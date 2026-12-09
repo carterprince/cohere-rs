@@ -4,7 +4,8 @@
 //! default PipeWire source, release to transcribe, and the text is pasted into the focused window:
 //! it is put on the clipboard (xclip through XWayland, which unlike wl-copy needs no focus;
 //! wl-clipboard without an X display), Shift+Insert is sent through ydotool, then the previous
-//! clipboard contents are restored. Escape while recording discards the recording.
+//! clipboard contents are restored. Escape while recording discards the recording. The last
+//! HISTORY_KEEP dictations are kept as WAV + transcript in `~/.local/share/cohere-rs/history`.
 
 use anyhow::{Context, Result};
 use evdev::{EventType, KeyCode};
@@ -20,6 +21,8 @@ use std::time::{Duration, Instant};
 const HOTKEY: KeyCode = KeyCode::KEY_F14;
 const CANCEL: KeyCode = KeyCode::KEY_ESC;
 const MIN_AUDIO_S: f64 = 0.25;
+/// Dictations kept in the history directory (16 kHz WAV + transcript each), oldest deleted first.
+const HISTORY_KEEP: usize = 100;
 
 enum Ev {
     Down(KeyCode),
@@ -233,6 +236,66 @@ fn paste(text: &str) {
     restore_selection(true, prim);
 }
 
+/// Clean up a recording before transcription (and saving): drop the first 50 ms, where some microphones
+/// (e.g. AMD laptop digital mics, which are suspended between recordings) put a loud wake-up burst, and
+/// remove DC offset with a one-pole high-pass (~12 Hz at 16 kHz; speech is untouched). Those mics can sit at
+/// a fifth of full scale, which makes players pop on every pause/play.
+fn condition(pcm: &mut Vec<f32>) {
+    pcm.drain(..pcm.len().min(800));
+    let Some(&first) = pcm.first() else { return };
+    let (mut prev_x, mut prev_y) = (first, 0.0f32);
+    for x in pcm.iter_mut() {
+        let y = *x - prev_x + 0.995 * prev_y;
+        prev_x = *x;
+        prev_y = y;
+        *x = y;
+    }
+}
+
+/// `$XDG_DATA_HOME/cohere-rs/history` (default `~/.local/share/cohere-rs/history`).
+fn history_dir() -> Option<PathBuf> {
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))?;
+    Some(data.join("cohere-rs/history"))
+}
+
+/// Save a dictation as `<local time>.wav` (16 kHz mono s16) + `<local time>.txt` (the transcript),
+/// then delete the oldest beyond HISTORY_KEEP. Names sort chronologically.
+fn save_history(pcm: &[f32], text: &str) -> Result<()> {
+    let dir = history_dir().context("no home directory")?;
+    std::fs::create_dir_all(&dir)?;
+    let stamp = run("date", &["+%Y%m%d-%H%M%S-%3N"], None).context("date")?;
+    let stamp = String::from_utf8_lossy(&stamp).trim().to_string();
+    let data: Vec<u8> = pcm.iter().flat_map(|&x| ((x.clamp(-1.0, 1.0) * 32767.0).round() as i16).to_le_bytes()).collect();
+    let mut wav = Vec::with_capacity(44 + data.len());
+    wav.extend(b"RIFF");
+    wav.extend((36 + data.len() as u32).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16u32.to_le_bytes());
+    wav.extend(1u16.to_le_bytes()); // PCM
+    wav.extend(1u16.to_le_bytes()); // mono
+    wav.extend(16000u32.to_le_bytes());
+    wav.extend((16000u32 * 2).to_le_bytes());
+    wav.extend(2u16.to_le_bytes());
+    wav.extend(16u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend((data.len() as u32).to_le_bytes());
+    wav.extend(data);
+    std::fs::write(dir.join(format!("{stamp}.wav")), wav)?;
+    std::fs::write(dir.join(format!("{stamp}.txt")), format!("{text}\n"))?;
+    let mut clips: Vec<PathBuf> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "wav"))
+        .collect();
+    clips.sort();
+    for old in &clips[..clips.len().saturating_sub(HISTORY_KEEP)] {
+        let _ = std::fs::remove_file(old);
+        let _ = std::fs::remove_file(old.with_extension("txt"));
+    }
+    Ok(())
+}
+
 /// `transcribe` maps 16 kHz mono samples to text.
 pub fn main(transcribe: &mut dyn FnMut(&[f32]) -> Result<String>, dry_run: bool) -> Result<()> {
     // Warm up (kernels, GPU buffers) so the first dictation isn't slow.
@@ -260,7 +323,8 @@ pub fn main(transcribe: &mut dyn FnMut(&[f32]) -> Result<String>, dry_run: bool)
             Ev::Up(HOTKEY) => {
                 let Some(r) = rec.take() else { continue };
                 let held = r.started.elapsed().as_secs_f64();
-                let pcm = r.stop();
+                let mut pcm = r.stop();
+                condition(&mut pcm);
                 let audio_s = pcm.len() as f64 / 16000.0;
                 if audio_s < MIN_AUDIO_S {
                     eprintln!("ignored {held:.2} s press ({audio_s:.2} s audio)");
@@ -271,7 +335,10 @@ pub fn main(transcribe: &mut dyn FnMut(&[f32]) -> Result<String>, dry_run: bool)
                     Ok(text) => {
                         eprintln!("{audio_s:.2} s audio -> {:.0} ms: {text:?}", t.elapsed().as_secs_f64() * 1e3);
                         if !text.is_empty() {
-                            let _ = out_tx.send(text);
+                            let _ = out_tx.send(text.clone());
+                        }
+                        if let Err(e) = save_history(&pcm, &text) {
+                            eprintln!("history: {e:#}");
                         }
                     }
                     Err(e) => eprintln!("transcribe: {e:#}"),

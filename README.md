@@ -63,7 +63,10 @@ cohere-rs daemon -m model-Q8_0.gguf
 
 Hold **F14** to record from the default PipeWire source and release to transcribe; the text is pasted into the
 focused window (clipboard and primary selection are set, Shift+Insert is sent, then both are restored).
-**Escape** while recording cancels. Presses shorter than 0.25 s are ignored.
+**Escape** while recording cancels. Presses shorter than 0.25 s are ignored. Recordings are cleaned up before
+transcription: the first 50 ms are dropped (some laptop microphones start with a loud burst when they wake) and DC
+offset is removed. The last 100 dictations are kept in `~/.local/share/cohere-rs/history/` as 16 kHz WAV files,
+each with a `.txt` of its transcript, e.g. to label later as training data.
 
 Requirements: read access to `/dev/input` (the `input` group), `pw-record`, `xclip` (or `wl-clipboard`), and
 `ydotool` with `ydotoold` running. The clipboard goes through XWayland with `xclip` when there is an X display:
