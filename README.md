@@ -26,11 +26,20 @@ How:
 
 ## Build
 
-Needs an NVIDIA GPU, the CUDA toolkit (`nvcc` at `/usr/local/cuda/bin/nvcc`, or set `NVCC`) and Rust. The
-kernels are compiled for the installed GPU (override with `CUDA_COMPUTE_CAP=86` etc.).
+NVIDIA (the fast path): needs the CUDA toolkit (`nvcc` at `/usr/local/cuda/bin/nvcc`, or set `NVCC`). The kernels
+are compiled for the installed GPU (override with `CUDA_COMPUTE_CAP=86` etc.).
 
 ```bash
 cargo build --release
+```
+
+Other GPUs (AMD, Intel): the `vulkan` feature runs the model through
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s Vulkan backend instead (same CLI and daemon).
+Needs cmake, a C++ compiler, `glslc` and the Vulkan headers (Fedora: `cmake gcc-c++ glslc vulkan-loader-devel
+vulkan-headers spirv-headers-devel`). On a Radeon 680M-class integrated GPU, Nano Q8_0 takes ~100 ms per clip.
+
+```bash
+cargo build --release --no-default-features --features vulkan
 ```
 
 ## Transcribe files

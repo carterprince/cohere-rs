@@ -2,6 +2,9 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/kernels.cu");
+    if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
+        return;
+    }
     let out = std::env::var("OUT_DIR").unwrap();
     println!("cargo:rerun-if-env-changed=CUDA_COMPUTE_CAP");
     // Target the installed GPU unless CUDA_COMPUTE_CAP is set (e.g. "86" for an RTX 3090).

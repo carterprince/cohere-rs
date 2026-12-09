@@ -2,19 +2,27 @@
 name = "cohere-rs"
 version = "0.1.0"
 edition = "2024"
-description = "Cohere Transcribe 2 (GGUF) speech recognition on CUDA, with a push-to-talk dictation daemon"
+description = "Fast Cohere Transcribe 2 (GGUF) speech recognition on CUDA, with a push-to-talk dictation daemon"
 license = "Apache-2.0"
+
+[features]
+default = ["cuda"]
+# The fast path: candle + custom CUDA kernels (NVIDIA).
+cuda = ["dep:candle-core", "dep:half", "dep:rayon", "dep:rustfft"]
+# Other GPUs: transcribe.cpp's Vulkan backend (build with --no-default-features --features vulkan).
+vulkan = ["dep:transcribe-cpp"]
 
 [dependencies]
 anyhow = "1.0.105"
-candle-core = { version = "0.11", features = ["cuda"] }
+candle-core = { version = "0.11", features = ["cuda"], optional = true }
 evdev = "0.13"
-half = "2.7.1"
+half = { version = "2.7.1", optional = true }
 hound = "3.5.1"
 libc = "0.2.191"
-rayon = "1.12.0"
-rustfft = "6.4.1"
+rayon = { version = "1.12.0", optional = true }
+rustfft = { version = "6.4.1", optional = true }
 serde_json = "1.0.157"
+transcribe-cpp = { version = "0.6.0", default-features = false, features = ["vulkan"], optional = true }
 
 [profile.release]
 debug = false

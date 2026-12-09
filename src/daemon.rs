@@ -5,7 +5,6 @@
 //! it is put on the clipboard, Shift+Insert is sent through ydotool, then the previous clipboard
 //! contents are restored. Escape while recording discards the recording.
 
-use crate::model::Model;
 use anyhow::{Context, Result};
 use evdev::{EventType, KeyCode};
 use std::collections::HashSet;
@@ -197,9 +196,10 @@ fn paste(text: &str) {
     restore_selection(true, prim);
 }
 
-pub fn main(m: &Model, prompt: &[u32], dry_run: bool) -> Result<()> {
-    // Warm up kernels and cuBLAS so the first dictation isn't slow.
-    m.transcribe(&vec![0.0; 16000], prompt)?;
+/// `transcribe` maps 16 kHz mono samples to text.
+pub fn main(transcribe: &mut dyn FnMut(&[f32]) -> Result<String>, dry_run: bool) -> Result<()> {
+    // Warm up (kernels, GPU buffers) so the first dictation isn't slow.
+    transcribe(&vec![0.0; 16000])?;
 
     let (tx, rx) = channel();
     thread::spawn(move || watch_inputs(tx));
@@ -230,8 +230,8 @@ pub fn main(m: &Model, prompt: &[u32], dry_run: bool) -> Result<()> {
                     continue;
                 }
                 let t = Instant::now();
-                match m.transcribe(&pcm, prompt) {
-                    Ok((text, _)) => {
+                match transcribe(&pcm) {
+                    Ok(text) => {
                         eprintln!("{audio_s:.2} s audio -> {:.0} ms: {text:?}", t.elapsed().as_secs_f64() * 1e3);
                         if !text.is_empty() {
                             let _ = out_tx.send(text);

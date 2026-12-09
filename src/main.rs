@@ -1,17 +1,26 @@
-//! cohere-rs: Cohere Transcribe 2 GGUF inference on candle + CUDA.
+//! cohere-rs: Cohere Transcribe 2 GGUF inference on candle + CUDA (feature `cuda`), or through
+//! transcribe.cpp's Vulkan backend (feature `vulkan`).
 //!
 //! usage: cohere-rs -m MODEL.gguf [--style verbatim|clean] [-l LANG|auto] [--cpu] [--repeat N] WAV...
 //!        cohere-rs daemon -m MODEL.gguf [--style S] [-l LANG]   (push-to-talk dictation, see daemon.rs)
 //! Prints one JSON line per file.
 
+#[cfg(all(feature = "cuda", feature = "vulkan"))]
+compile_error!("enable one of the `cuda` and `vulkan` features");
+#[cfg(not(any(feature = "cuda", feature = "vulkan")))]
+compile_error!("enable the `cuda` or the `vulkan` feature");
+
 mod daemon;
+#[cfg(feature = "cuda")]
 mod kern;
+#[cfg(feature = "cuda")]
 mod mel;
+#[cfg(feature = "cuda")]
 mod model;
+#[cfg(feature = "cuda")]
 mod text;
 
 use anyhow::{bail, Context, Result};
-use candle_core::Device;
 use std::path::PathBuf;
 
 fn read_wav(path: &PathBuf) -> Result<Vec<f32>> {
@@ -46,6 +55,50 @@ fn main() -> Result<()> {
         }
     }
     let model = model.context("usage: cohere-rs -m MODEL.gguf [--style S] [-l LANG] [--cpu] [--repeat N] WAV...")?;
+    run(model, style, lang, cpu, repeat, files, daemon, dry_run)
+}
+
+#[cfg(feature = "vulkan")]
+#[allow(clippy::too_many_arguments)]
+fn run(model: PathBuf, style: String, lang: Option<String>, cpu: bool, repeat: usize, files: Vec<PathBuf>, daemon: bool, dry_run: bool) -> Result<()> {
+    use transcribe_cpp as tc;
+    tc::disable_logging();
+    let t0 = std::time::Instant::now();
+    let backend = if cpu { tc::Backend::Cpu } else { tc::Backend::Auto };
+    let m = tc::Model::load_with(&model, &tc::ModelOptions { backend, ..Default::default() }).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let mut session = m.session().map_err(|e| anyhow::anyhow!("{e}"))?;
+    let gpus: Vec<String> = tc::devices().into_iter().map(|d| d.description).collect();
+    eprintln!("loaded {} in {:.0} ms (devices: {})", model.display(), t0.elapsed().as_secs_f64() * 1e3, gpus.join(", "));
+    let opts = tc::RunOptions {
+        language: lang,
+        transcript_style: if style == "clean" { tc::TranscriptStyle::Clean } else { tc::TranscriptStyle::Verbatim },
+        ..Default::default()
+    };
+    let mut transcribe = |pcm: &[f32]| -> Result<String> {
+        Ok(session.run(pcm, &opts).map_err(|e| anyhow::anyhow!("{e}"))?.text.trim().to_string())
+    };
+    if daemon {
+        return daemon::main(&mut transcribe, dry_run);
+    }
+    for f in &files {
+        let pcm = read_wav(f)?;
+        for _ in 0..repeat {
+            let t = std::time::Instant::now();
+            let text = transcribe(&pcm)?;
+            let total = t.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "{}",
+                serde_json::json!({ "file": f.display().to_string(), "text": text, "audio_s": pcm.len() as f64 / 16000.0, "total_ms": total })
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn run(model: PathBuf, style: String, lang: Option<String>, cpu: bool, repeat: usize, files: Vec<PathBuf>, daemon: bool, dry_run: bool) -> Result<()> {
+    use candle_core::Device;
     let dev = if cpu { Device::Cpu } else { Device::new_cuda(0)? };
 
     let t0 = std::time::Instant::now();
@@ -54,7 +107,7 @@ fn main() -> Result<()> {
     eprintln!("loaded {} ({}) in {:.0} ms", model.display(), m.weight_type, t0.elapsed().as_secs_f64() * 1e3);
     let prompt = m.prompt(&style, lang.as_deref())?;
     if daemon {
-        return daemon::main(&m, &prompt, dry_run);
+        return daemon::main(&mut |pcm| Ok(m.transcribe(pcm, &prompt)?.0), dry_run);
     }
 
     for f in &files {
