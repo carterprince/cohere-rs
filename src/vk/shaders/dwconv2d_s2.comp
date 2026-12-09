@@ -1,0 +1,21 @@
+#version 460
+// Depthwise Conv2d(C, 3x3, stride 2, pad 1, groups C) + bias. in [H][W][C] -> out [H1][W1][C].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x, w, b, o; int C, H, W, H1, W1; } p;
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p.C * p.H1 * p.W1) return;
+    const int c = idx % p.C, f = (idx / p.C) % p.W1, t = idx / (p.C * p.W1);
+    float acc = F32(p.b).d[c];
+    for (int i = 0; i < 3; ++i) {
+        const int tt = 2 * t + i - 1;
+        if (tt < 0 || tt >= p.H) continue;
+        for (int j = 0; j < 3; ++j) {
+            const int ff = 2 * f + j - 1;
+            if (ff < 0 || ff >= p.W) continue;
+            acc += F32(p.w).d[c * 9 + i * 3 + j] * F32(p.x).d[(tt * p.W + ff) * p.C + c];
+        }
+    }
+    F32(p.o).d[idx] = acc;
+}

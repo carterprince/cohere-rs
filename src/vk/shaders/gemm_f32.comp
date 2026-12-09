@@ -1,0 +1,49 @@
+#version 460
+// out[M][N] = X[M][K] . W[N][K]^T (+ bias[N]) (then SiLU if act != 0); all f32.
+// N % 64 == 0, K % 16 == 0. Workgroup 256 -> 128 x 64 tile; thread (tx, ty) owns rows ty + 16 i,
+// columns tx + 16 j.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x, w, b, o; int M, N, K, act; } p;
+shared float xs[16][128];
+shared float ws[16][64];
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int tx = tid & 15, ty = tid >> 4;
+    const int m0 = int(gl_WorkGroupID.y) * 128, n0 = int(gl_WorkGroupID.x) * 64;
+    const int K4 = p.K / 4;
+    float acc[8][4];
+    for (int i = 0; i < 8; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    for (int k0 = 0; k0 < p.K; k0 += 16) {
+        for (int e = tid; e < 512; e += 256) {
+            const int r = e >> 2, c = e & 3, m = m0 + r;
+            const vec4 v = m < p.M ? V4(p.x).d[m * K4 + k0 / 4 + c] : vec4(0.0);
+            xs[c * 4][r] = v.x; xs[c * 4 + 1][r] = v.y; xs[c * 4 + 2][r] = v.z; xs[c * 4 + 3][r] = v.w;
+        }
+        {
+            const int r = tid >> 2, c = tid & 3;
+            const vec4 v = V4(p.w).d[(n0 + r) * K4 + k0 / 4 + c];
+            ws[c * 4][r] = v.x; ws[c * 4 + 1][r] = v.y; ws[c * 4 + 2][r] = v.z; ws[c * 4 + 3][r] = v.w;
+        }
+        barrier();
+        for (int c = 0; c < 16; ++c) {
+            float b[4];
+            for (int j = 0; j < 4; ++j) b[j] = ws[c][tx + 16 * j];
+            for (int i = 0; i < 8; ++i) {
+                const float a = xs[c][ty + 16 * i];
+                for (int j = 0; j < 4; ++j) acc[i][j] += a * b[j];
+            }
+        }
+        barrier();
+    }
+    for (int i = 0; i < 8; ++i) {
+        const int m = m0 + ty + 16 * i;
+        if (m >= p.M) continue;
+        for (int j = 0; j < 4; ++j) {
+            const int n = n0 + tx + 16 * j;
+            float v = acc[i][j] + (p.b != 0 ? F32(p.b).d[n] : 0.0);
+            if (p.act != 0) v = silu(v);
+            F32(p.o).d[m * p.N + n] = v;
+        }
+    }
+}

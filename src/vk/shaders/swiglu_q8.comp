@@ -1,0 +1,13 @@
+#version 460
+// out [n][F] (q8) = silu(g + gb) * (u + ub); g / u rows have strides gs / us. F % 32 == 0.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t g, u, gb, ub, q, qd; int gs, us, n, F; } p;
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p.n * p.F) return;
+    const int r = idx / p.F, c = idx % p.F;
+    const float gv = F32(p.g).d[r * p.gs + c] + (p.gb != 0 ? F32(p.gb).d[c] : 0.0);
+    const float uv = F32(p.u).d[r * p.us + c] + (p.ub != 0 ? F32(p.ub).d[c] : 0.0);
+    store_q8(p.q, p.qd, uint(idx), silu(gv) * uv);
+}

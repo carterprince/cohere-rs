@@ -1,0 +1,29 @@
+#version 460
+// Subsampling stage 0: Conv2d(1 -> C, 3x3, stride 2, pad 1) + bias + SiLU.
+// mel [F][L] (freq-major); image (H = time, W = freq). out [H1][W1][C] (channel-last).
+// Workgroup = one output time step t and 16 consecutive frequencies; invocation = channel
+// (C == 256). The 3 x 33 input xpatch sits in shared memory; each channel's 9 weights in registers.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t mel, w, b, o; int L, F, C, H1, W1; } p;
+shared float xpatch[3][33];
+void main() {
+    const int c = int(gl_LocalInvocationID.x);
+    const int f0 = int(gl_WorkGroupID.x) * 16, t = int(gl_WorkGroupID.y);
+    if (c < 99) {
+        const int i = c / 33, j = c % 33;
+        const int tt = 2 * t + i - 1, ff = 2 * f0 + j - 1;
+        xpatch[i][j] = (tt < 0 || tt >= p.L || ff < 0 || ff >= p.F) ? 0.0 : F32(p.mel).d[ff * p.L + tt];
+    }
+    barrier();
+    float w[9];
+    for (int k = 0; k < 9; ++k) w[k] = F32(p.w).d[c * 9 + k];
+    const float b = F32(p.b).d[c];
+    for (int f = 0; f < 16; ++f) {
+        if (f0 + f >= p.W1) break;
+        float acc = b;
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) acc += w[i * 3 + j] * xpatch[i][2 * f + j];
+        F32(p.o).d[(t * p.W1 + f0 + f) * p.C + c] = silu(acc);
+    }
+}

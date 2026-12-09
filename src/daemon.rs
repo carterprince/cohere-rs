@@ -2,8 +2,9 @@
 //!
 //! Hold the hotkey (F14; remap a convenient key to it with udev hwdb) to record from the
 //! default PipeWire source, release to transcribe, and the text is pasted into the focused window:
-//! it is put on the clipboard, Shift+Insert is sent through ydotool, then the previous clipboard
-//! contents are restored. Escape while recording discards the recording.
+//! it is put on the clipboard (xclip through XWayland, which unlike wl-copy needs no focus;
+//! wl-clipboard without an X display), Shift+Insert is sent through ydotool, then the previous
+//! clipboard contents are restored. Escape while recording discards the recording.
 
 use anyhow::{Context, Result};
 use evdev::{EventType, KeyCode};
@@ -137,10 +138,27 @@ fn run(cmd: &str, args: &[&str], input: Option<&[u8]>) -> Option<Vec<u8>> {
     o.status.success().then_some(o.stdout)
 }
 
-/// Set the clipboard. wl-copy forks a server that keeps serving the selection, so its stdout must
+/// Clipboard access. GNOME has no Wayland data-control protocol, so wl-copy/wl-paste must grab
+/// keyboard focus with a hidden surface on every call, which flickers the focused window. Through
+/// XWayland, xclip needs no focus and Mutter mirrors the X selections to Wayland. wl-clipboard is
+/// the fallback when there is no X display.
+fn use_x() -> bool {
+    static X: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *X.get_or_init(|| std::env::var_os("DISPLAY").is_some() && run("xclip", &["-version"], None).is_some())
+}
+
+fn sel(primary: bool) -> &'static str {
+    if primary { "primary" } else { "clipboard" }
+}
+
+/// Set a selection. The setter forks a server that keeps serving the selection, so its stdout must
 /// not be a pipe we read (that would block until the selection is replaced).
-fn set_clipboard(args: &[&str], data: &[u8]) -> bool {
-    let Ok(mut c) = Command::new("wl-copy").args(args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+fn set_selection(primary: bool, ty: Option<&str>, data: &[u8]) -> bool {
+    let mut args: Vec<&str> = if use_x() { vec!["-selection", sel(primary), "-i"] } else if primary { vec!["--primary"] } else { vec![] };
+    if let Some(t) = ty {
+        args.extend(["-t", t]);
+    }
+    let Ok(mut c) = Command::new(if use_x() { "xclip" } else { "wl-copy" }).args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
         return false;
     };
     if let Some(mut i) = c.stdin.take() {
@@ -149,11 +167,27 @@ fn set_clipboard(args: &[&str], data: &[u8]) -> bool {
     c.wait().is_ok_and(|s| s.success())
 }
 
+/// Read a selection, as type `ty` (or the default text type).
+fn get_selection(primary: bool, ty: Option<&str>) -> Option<Vec<u8>> {
+    let mut args: Vec<&str> = vec!["1"];
+    if use_x() {
+        args.extend(["xclip", "-selection", sel(primary), "-o"]);
+    } else {
+        args.extend(["wl-paste", "--no-newline"]);
+        if primary {
+            args.push("--primary");
+        }
+    }
+    if let Some(t) = ty {
+        args.extend(["-t", t]);
+    }
+    run("timeout", &args, None)
+}
+
 /// Wait until the selection holds `data` (up to ~0.5 s).
 fn selection_is(primary: bool, data: &[u8]) -> bool {
-    let args: &[&str] = if primary { &["1", "wl-paste", "--primary", "--no-newline"] } else { &["1", "wl-paste", "--no-newline"] };
     for _ in 0..25 {
-        if run("timeout", args, None).is_some_and(|d| d == data) {
+        if get_selection(primary, None).is_some_and(|d| d == data) {
             return true;
         }
         thread::sleep(Duration::from_millis(20));
@@ -161,21 +195,24 @@ fn selection_is(primary: bool, data: &[u8]) -> bool {
     false
 }
 
-/// Current contents of a selection (plain text if offered, else its first type).
+/// Current contents of a selection (UTF-8 text if offered, else its first MIME type).
 fn save_selection(primary: bool) -> Option<(String, Vec<u8>)> {
-    let p: &[&str] = if primary { &["--primary"] } else { &[] };
-    let types = run("timeout", &[&["1", "wl-paste", "--list-types"], p].concat(), None)?;
+    let types = if use_x() {
+        run("timeout", &["1", "xclip", "-selection", sel(primary), "-t", "TARGETS", "-o"], None)?
+    } else {
+        run("timeout", &[&["1", "wl-paste", "--list-types"][..], if primary { &["--primary"][..] } else { &[] }].concat(), None)?
+    };
     let types = String::from_utf8_lossy(&types).lines().map(str::to_owned).collect::<Vec<_>>();
-    let ty = types.iter().find(|t| *t == "text/plain;charset=utf-8").or(types.first())?.clone();
-    let data = run("timeout", &[&["1", "wl-paste", "--no-newline", "-t", &ty], p].concat(), None)?;
+    let ty = types.iter().find(|t| *t == "text/plain;charset=utf-8").or(types.iter().find(|t| t.contains('/')))?.clone();
+    let data = get_selection(primary, Some(&ty))?;
     Some((ty, data))
 }
 
 fn restore_selection(primary: bool, saved: Option<(String, Vec<u8>)>) {
-    let p: &[&str] = if primary { &["--primary"] } else { &[] };
     match saved {
-        Some((ty, data)) => set_clipboard(&[&["-t", &ty], p].concat(), &data),
-        None => set_clipboard(&[&["--clear"], p].concat(), &[]),
+        Some((ty, data)) => set_selection(primary, Some(&ty), &data),
+        None if use_x() => set_selection(primary, None, &[]),
+        None => run("wl-copy", &[&["--clear"][..], if primary { &["--primary"][..] } else { &[] }].concat(), None).is_some(),
     };
 }
 
@@ -184,7 +221,7 @@ fn restore_selection(primary: bool, saved: Option<(String, Vec<u8>)>) {
 fn paste(text: &str) {
     let (clip, prim) = (save_selection(false), save_selection(true));
     let data = text.as_bytes();
-    let ok = set_clipboard(&[], data) && set_clipboard(&["--primary"], data);
+    let ok = set_selection(false, None, data) && set_selection(true, None, data);
     if !ok || !selection_is(false, data) || !selection_is(true, data) {
         eprintln!("could not set the clipboard/primary selection; not pasting");
     } else if run("ydotool", &["key", "42:1", "110:1", "110:0", "42:0"], None).is_none() {

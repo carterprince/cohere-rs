@@ -1,0 +1,24 @@
+#version 460
+// One workgroup per row (d % 256 == 0):
+//   y != 0: x = x + scale * (y + yb)      y == 0: x = x + yb   (yb nullable)
+//   w != 0: h = x * rsqrt(mean(x^2) + eps) * w, stored as q8 (hq, hd)
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x, y, yb, w, hq, hd; float scale, eps; int d; } p;
+void main() {
+    const uint r = gl_WorkGroupID.x, base = r * uint(p.d);
+    float ss = 0.0;
+    for (uint k = gl_LocalInvocationID.x; k < uint(p.d); k += 256u) {
+        float v = F32(p.x).d[base + k];
+        const float b = p.yb != 0 ? F32(p.yb).d[k] : 0.0;
+        if (p.y != 0) v += p.scale * (F32(p.y).d[base + k] + b);
+        else v += b;
+        F32(p.x).d[base + k] = v;
+        ss += v * v;
+    }
+    if (p.w == 0) return;
+    ss = wg_sum(ss);
+    const float inv = inversesqrt(ss / float(p.d) + p.eps);
+    for (uint k = gl_LocalInvocationID.x; k < uint(p.d); k += 256u)
+        store_q8(p.hq, p.hd, base + k, F32(p.x).d[base + k] * inv * F32(p.w).d[k]);
+}

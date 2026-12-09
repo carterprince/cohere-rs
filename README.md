@@ -33,14 +33,19 @@ are compiled for the installed GPU (override with `CUDA_COMPUTE_CAP=86` etc.).
 cargo build --release
 ```
 
-Other GPUs (AMD, Intel): the `vulkan` feature runs the model through
-[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s Vulkan backend instead (same CLI and daemon).
-Needs cmake, a C++ compiler, `glslc` and the Vulkan headers (Fedora: `cmake gcc-c++ glslc vulkan-loader-devel
-vulkan-headers spirv-headers-devel`). On a Radeon 680M-class integrated GPU, Nano Q8_0 takes ~100 ms per clip.
+Other GPUs (AMD, Intel): the `vk` feature runs the model on its own Vulkan compute shaders (same CLI and daemon).
+Projections are int8 dot-product kernels on Q8_0 weights (other quant types are requantized to Q8_0 at load), and
+decoder steps replay a pre-recorded command buffer. Needs `glslc` (Fedora: `glslc`). On a Radeon 660M (Ryzen 5
+6650U), Nano Q8_0 takes 48 ms for a 0-3 s clip and 238 ms for 10 s+, about 1.4-1.8x faster than transcribe.cpp's
+Vulkan backend.
 
 ```bash
-cargo build --release --no-default-features --features vulkan
+cargo build --release --no-default-features --features vk
 ```
+
+The `vulkan` feature instead runs the model through
+[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s Vulkan backend (needs cmake, a C++ compiler,
+`glslc` and the Vulkan headers). Built together with `vk`, `--ggml` selects it.
 
 ## Transcribe files
 
@@ -60,8 +65,9 @@ Hold **F14** to record from the default PipeWire source and release to transcrib
 focused window (clipboard and primary selection are set, Shift+Insert is sent, then both are restored).
 **Escape** while recording cancels. Presses shorter than 0.25 s are ignored.
 
-Requirements: read access to `/dev/input` (the `input` group), `pw-record`, `wl-clipboard`, and `ydotool` with
-`ydotoold` running. Most keyboards have no F14, so remap a key to it, e.g. Right Shift with a udev hwdb rule:
+Requirements: read access to `/dev/input` (the `input` group), `pw-record`, `xclip` (or `wl-clipboard`), and
+`ydotool` with `ydotoold` running. The clipboard goes through XWayland with `xclip` when there is an X display:
+on GNOME, `wl-copy`/`wl-paste` have to take keyboard focus for a moment, which flickers the focused window. Most keyboards have no F14, so remap a key to it, e.g. Right Shift with a udev hwdb rule:
 
 ```
 evdev:input:b0003*

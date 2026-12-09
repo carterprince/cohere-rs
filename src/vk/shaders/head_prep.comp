@@ -1,0 +1,35 @@
+#version 460
+// Heads out of a projection: src rows [n][stride], head hh at column hh * hd. Optional per-head
+// RMSNorm (nw) and NEOX RoPE (cos / sin [pos][hd/2], position pos0 + i). dst [nh][cap][hd] at row
+// dst_pos0 + i. posp (nullable) adds the device-side position to pos0, and to dst_pos0 if posp_dst.
+// Grid (n, nh), workgroup 128 >= hd.
+#include "common.glsl"
+layout(local_size_x = 128) in;
+layout(push_constant) uniform P { uint64_t src, nw, cs, sn, dst, posp; int stride, hd, pos0, cap, dst_pos0, posp_dst; float eps; } p;
+shared float buf[128];
+void main() {
+    int pos0 = p.pos0, dst_pos0 = p.dst_pos0;
+    if (p.posp != 0) {
+        const int ps = I32(p.posp).d[0];
+        pos0 += ps;
+        if (p.posp_dst != 0) dst_pos0 += ps;
+    }
+    const int i = int(gl_WorkGroupID.x), hh = int(gl_WorkGroupID.y), k = int(gl_LocalInvocationID.x);
+    float v = k < p.hd ? F32(p.src).d[i * p.stride + hh * p.hd + k] : 0.0;
+    if (p.nw != 0) {
+        const float ss = wg_sum(v * v);
+        if (k < p.hd) v = v * inversesqrt(ss / float(p.hd) + p.eps) * F32(p.nw).d[k];
+    }
+    float o = v;
+    if (p.cs != 0) {
+        buf[k] = v;
+        barrier();
+        if (k < p.hd) {
+            const int half_ = p.hd / 2;
+            const int b = (pos0 + i) * half_;
+            o = k < half_ ? buf[k] * F32(p.cs).d[b + k] - buf[k + half_] * F32(p.sn).d[b + k]
+                          : buf[k] * F32(p.cs).d[b + k - half_] + buf[k - half_] * F32(p.sn).d[b + k - half_];
+        }
+    }
+    if (k < p.hd) F32(p.dst).d[(hh * p.cap + dst_pos0 + i) * p.hd + k] = o;
+}

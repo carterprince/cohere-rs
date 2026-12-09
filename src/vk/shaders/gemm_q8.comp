@@ -1,0 +1,90 @@
+#version 460
+// out[M][N] (f32) = X . W^T with both operands int8 per 32-block (scale per block):
+//   out[m][n] = sum_b dx[m][b] * dw[n][b] * dot(qx[m][b], qw[n][b])
+// qx: [M][K/4] uint (4 x int8), dx: [M][K/32]; qw: [N][K/4], dw: [N][K/32]. N % 64 == 0, K % 64 == 0.
+// Workgroup 256 threads -> TM x 64 output tile; thread (tx, ty) owns rows ty + 16 i and columns
+// tx + 16 j (strided, so a wave's shared-memory reads are contiguous or broadcast). Two K blocks
+// (64 values) per stage.
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 256) in;
+#ifndef RI
+#define RI 8 // rows per thread; TM = 16 * RI (variants: build.rs)
+#endif
+const int TM = 16 * RI;
+layout(push_constant) uniform P { uint64_t qx_, dx_, qw_, dw_, o_; int M, N, K; } p;
+
+shared uvec4 sx[4][TM]; // [uvec4 within the 64-byte stage][row]
+shared uvec4 sw[4][64];
+shared float sdx[2][TM];
+shared float sdw[2][64];
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int tx = tid & 15, ty = tid >> 4;
+    const int m0 = int(gl_WorkGroupID.y) * TM, n0 = int(gl_WorkGroupID.x) * 64;
+    const int KU4 = p.K / 16, KB = p.K / 32;
+    float acc[RI][4];
+    for (int i = 0; i < RI; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
+    // Global -> register prefetch of the next stage while the current one is computed.
+    // X tile: TM rows x 4 uvec4 -> RI/2 (rounded up) uvec4 per invocation; W tile: 1 uvec4.
+    const int XN = (TM * 4 + 255) / 256;
+    uvec4 px[XN];
+    float pdx = 0.0, pdw = 0.0;
+    uvec4 pw;
+    // stage loader: invocation e (< TM*4) loads row e>>2, uvec4 e&3 of X; tid -> W row tid>>2
+    #define LOAD(k0) { \
+        for (int u = 0; u < XN; ++u) { \
+            const int e = tid + 256 * u, r = e >> 2, c = e & 3, m = m0 + r; \
+            px[u] = (e < TM * 4 && m < p.M) ? U4(p.qx_).d[m * KU4 + (k0) / 16 + c] : uvec4(0); \
+        } \
+        pw = U4(p.qw_).d[(n0 + (tid >> 2)) * KU4 + (k0) / 16 + (tid & 3)]; \
+        if (tid < TM * 2) { const int r = tid >> 1, bb = tid & 1; \
+            pdx = m0 + r < p.M ? F32(p.dx_).d[(m0 + r) * KB + (k0) / 32 + bb] : 0.0; } \
+        if (tid < 128) { const int r = tid >> 1, bb = tid & 1; \
+            pdw = F32(p.dw_).d[(n0 + r) * KB + (k0) / 32 + bb]; } \
+    }
+    LOAD(0)
+    for (int k0 = 0; k0 < p.K; k0 += 64) {
+        for (int u = 0; u < XN; ++u) {
+            const int e = tid + 256 * u;
+            if (e < TM * 4) sx[e & 3][e >> 2] = px[u];
+        }
+        sw[tid & 3][tid >> 2] = pw;
+        if (tid < TM * 2) sdx[tid & 1][tid >> 1] = pdx;
+        if (tid < 128) sdw[tid & 1][tid >> 1] = pdw;
+        barrier();
+        if (k0 + 64 < p.K) LOAD(k0 + 64)
+        for (int bb = 0; bb < 2; ++bb) {
+            uvec4 b0[4], b1[4];
+            float db[4];
+            for (int j = 0; j < 4; ++j) {
+                b0[j] = sw[2 * bb][tx + 16 * j];
+                b1[j] = sw[2 * bb + 1][tx + 16 * j];
+                db[j] = sdw[bb][tx + 16 * j];
+            }
+            for (int i = 0; i < RI; ++i) {
+                const uvec4 a0 = sx[2 * bb][ty + 16 * i], a1 = sx[2 * bb + 1][ty + 16 * i];
+                const float da = sdx[bb][ty + 16 * i];
+                for (int j = 0; j < 4; ++j) {
+                    int s = 0;
+                    s = dotPacked4x8AccSatEXT(int(a0.x), int(b0[j].x), s);
+                    s = dotPacked4x8AccSatEXT(int(a0.y), int(b0[j].y), s);
+                    s = dotPacked4x8AccSatEXT(int(a0.z), int(b0[j].z), s);
+                    s = dotPacked4x8AccSatEXT(int(a0.w), int(b0[j].w), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.x), int(b1[j].x), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.y), int(b1[j].y), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.z), int(b1[j].z), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.w), int(b1[j].w), s);
+                    acc[i][j] += float(s) * (da * db[j]);
+                }
+            }
+        }
+        barrier();
+    }
+    for (int i = 0; i < RI; ++i) {
+        const int m = m0 + ty + 16 * i;
+        if (m >= p.M) continue;
+        for (int j = 0; j < 4; ++j) F32(p.o_).d[m * p.N + n0 + tx + 16 * j] = acc[i][j];
+    }
+}

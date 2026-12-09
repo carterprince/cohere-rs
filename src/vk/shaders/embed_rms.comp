@@ -1,0 +1,19 @@
+#version 460
+// Embedding gather + RMSNorm: x[r] = table[ids[r]], h[r] = rms(x[r]) * w as q8. One workgroup per row.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t table, ids, x, w, hq, hd; float eps; int d; } p;
+void main() {
+    const uint r = gl_WorkGroupID.x, base = r * uint(p.d);
+    const uint src = U32(p.ids).d[r] * uint(p.d);
+    float ss = 0.0;
+    for (uint k = gl_LocalInvocationID.x; k < uint(p.d); k += 256u) {
+        const float v = F32(p.table).d[src + k];
+        F32(p.x).d[base + k] = v;
+        ss += v * v;
+    }
+    ss = wg_sum(ss);
+    const float inv = inversesqrt(ss / float(p.d) + p.eps);
+    for (uint k = gl_LocalInvocationID.x; k < uint(p.d); k += 256u)
+        store_q8(p.hq, p.hd, base + k, F32(p.x).d[base + k] * inv * F32(p.w).d[k]);
+}

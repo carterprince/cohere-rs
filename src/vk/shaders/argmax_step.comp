@@ -1,0 +1,36 @@
+#version 460
+// Greedy pick over logits [V] (lowest index on ties); token -> tok[0] and hist[*posp - n0 + 1],
+// then *posp += 1. One workgroup.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t logits, tok, hist, posp; int V, n0; } p;
+shared float bv[256];
+shared int bi[256];
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    float best = -1.0 / 0.0;
+    int idx = 0x7fffffff;
+    for (int j = tid; j < p.V; j += 256) {
+        const float v = F32(p.logits).d[j];
+        if (v > best) { best = v; idx = j; }
+    }
+    bv[tid] = best;
+    bi[tid] = idx;
+    barrier();
+    for (int s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            const float ov = bv[tid + s];
+            const int oi = bi[tid + s];
+            if (ov > bv[tid] || (ov == bv[tid] && oi < bi[tid])) { bv[tid] = ov; bi[tid] = oi; }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        int id = bi[0];
+        if (id < 0 || id >= p.V) id = 0;  // all-NaN logits: never index out of bounds
+        const int ps = I32(p.posp).d[0];
+        U32(p.tok).d[0] = uint(id);
+        U32(p.hist).d[ps - p.n0 + 1] = uint(id);
+        I32(p.posp).d[0] = ps + 1;
+    }
+}

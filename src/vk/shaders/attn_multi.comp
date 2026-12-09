@@ -1,0 +1,61 @@
+#version 460
+// Attention for many queries (encoder, prompt pass). q [nh][nq][hd]; k, v [nkv][cap][hd];
+// out q8 [nq][nh * hd]. causal_past >= 0: query i sees keys <= causal_past + i.
+// One 32-invocation cluster per query, QPW queries per workgroup (same head): lanes split the
+// keys for the scores (thread per key, q in shared memory), then the head dims for P.V (vec4 per
+// lane, hd <= 128). Reductions stay within the cluster. Grid (ceil(nq / QPW), nh).
+#include "common.glsl"
+#ifndef QPW
+#define QPW 8
+#endif
+#ifndef MAXK
+#define MAXK 512
+#endif
+layout(local_size_x = 32 * QPW) in;
+layout(push_constant) uniform P { uint64_t q, k, v, oq, od, posp; int nq, nh, nkv, hd, cap, kv_len, causal_past; float scale; } p;
+shared vec4 qs[QPW][32];
+shared float sc[QPW][MAXK];
+void main() {
+    const int tid = int(gl_LocalInvocationID.x), lane = tid & 31, cl = tid >> 5;
+    const int h = int(gl_WorkGroupID.y), kh = h / (p.nh / p.nkv), hd4 = p.hd / 4;
+    const int i = int(gl_WorkGroupID.x) * QPW + cl;
+    const bool live = i < p.nq;
+    const int lim = !live ? 0 : (p.causal_past >= 0 ? min(p.kv_len, p.causal_past + i + 1) : p.kv_len);
+    if (lane < hd4) qs[cl][lane] = live ? V4(p.q).d[(h * p.nq + i) * hd4 + lane] : vec4(0.0);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    const int kb = kh * p.cap * hd4;
+    float m = -1.0 / 0.0;
+    for (int j = lane; j < lim; j += 32) {
+        float s = 0.0;
+        for (int c = 0; c < hd4; ++c) s += dot(qs[cl][c], V4(p.k).d[kb + j * hd4 + c]);
+        s *= p.scale;
+        sc[cl][j] = s;
+        m = max(m, s);
+    }
+    m = subgroupClusteredMax(m, 32);
+    float sum = 0.0;
+    for (int j = lane; j < lim; j += 32) {
+        const float e = exp(sc[cl][j] - m);
+        sc[cl][j] = e;
+        sum += e;
+    }
+    sum = subgroupClusteredAdd(sum, 32);
+    subgroupMemoryBarrierShared();
+    subgroupBarrier();
+    vec4 acc = vec4(0.0);
+    if (lane < hd4)
+        for (int j = 0; j < lim; ++j) acc += sc[cl][j] * V4(p.v).d[kb + j * hd4 + lane];
+    acc /= sum;
+    // q8 store: 4 consecutive values per lane; a 32-value block spans 8 lanes
+    if (live) {
+        const uint base = uint(i * p.nh * p.hd + h * p.hd + 4 * lane);
+        const float amax = subgroupClusteredMax(lane < hd4 ? max(max(abs(acc.x), abs(acc.y)), max(abs(acc.z), abs(acc.w))) : 0.0, 8);
+        if (lane < hd4) {
+            const float d = amax / 127.0, id = d > 0.0 ? 1.0 / d : 0.0;
+            const ivec4 qv = ivec4(round(acc * id));
+            U32(p.oq).d[base >> 2] = uint(qv.x & 255) | uint(qv.y & 255) << 8 | uint(qv.z & 255) << 16 | uint(qv.w & 255) << 24;
+            if ((lane & 7) == 0) F32(p.od).d[base >> 5] = d;
+        }
+    }
+}

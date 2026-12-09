@@ -1,0 +1,11 @@
+#version 460
+// Subsampling output [T][F][C] -> q8 [T][C * F] (torch transpose(1, 2).reshape(T, C * F)).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x, q, qd; int T, F, C; } p;
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p.T * p.C * p.F) return;  // whole 32-clusters: C * F % 32 == 0
+    const int row = p.C * p.F, t = idx / row, k = idx % row, c = k / p.F, f = k % p.F;
+    store_q8(p.q, p.qd, uint(idx), F32(p.x).d[(t * p.F + f) * p.C + c]);
+}

@@ -1,0 +1,10 @@
+#version 460
+// f32 [n] -> q8 [n] (n % 32 == 0).
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x, q, qd; int n; } p;
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p.n) return;
+    store_q8(p.q, p.qd, uint(idx), F32(p.x).d[idx]);
+}

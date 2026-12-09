@@ -1,0 +1,21 @@
+#version 460
+// Conformer conv module middle: in [T][2d] (pointwise1 without bias), b1 [2d]: GLU -> depthwise
+// Conv1d(K, pad (K-1)/2) + bias -> BatchNorm (x * alpha + beta) -> SiLU. w [K][d]. out q8 [T][d].
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t x, b1, w, dwb, alpha, beta, q, qd; int T, d, K; } p;
+void main() {
+    const int idx = int(gl_GlobalInvocationID.x);
+    if (idx >= p.T * p.d) return;
+    const int t = idx / p.d, c = idx % p.d, kp = (p.K - 1) / 2;
+    const float ba = F32(p.b1).d[c], bg = F32(p.b1).d[p.d + c];
+    float acc = 0.0;
+    for (int j = 0; j < p.K; ++j) {
+        const int tt = t + j - kp;
+        if (tt < 0 || tt >= p.T) continue;
+        const int row = tt * 2 * p.d;
+        acc += (F32(p.x).d[row + c] + ba) * sigm(F32(p.x).d[row + p.d + c] + bg) * F32(p.w).d[j * p.d + c];
+    }
+    const float y = (acc + F32(p.dwb).d[c]) * F32(p.alpha).d[c] + F32(p.beta).d[c];
+    store_q8(p.q, p.qd, uint(idx), silu(y));
+}

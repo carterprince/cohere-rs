@@ -1,0 +1,62 @@
+#version 460
+// q [nh][nq][hd]; k, v [nkv][cap][hd] (first kv_len rows valid); out q8 [nq][nh * hd].
+// causal_past >= 0: query i sees keys <= causal_past + i. posp (nullable) adds the device-side
+// position to kv_len and causal_past. Grid (nq, nh), workgroup 256; hd % 32 == 0, hd <= 128,
+// kv_len <= MAXK.
+// Scores: a 32-invocation cluster per key, lane l holding vec4 l of the head dim (coalesced
+// reads, clustered sum). P.V: groups of hd/4 invocations (vec4 each) stride over keys, then the
+// groups' partials are summed.
+#include "common.glsl"
+layout(local_size_x = 256) in;
+layout(push_constant) uniform P { uint64_t q, k, v, oq, od, posp; int nq, nh, nkv, hd, cap, kv_len, causal_past; float scale; } p;
+#ifndef MAXK
+#define MAXK 5120
+#endif
+shared float sc[MAXK];
+shared vec4 part[256];
+void main() {
+    int kv_len = p.kv_len, cp = p.causal_past;
+    if (p.posp != 0) {
+        const int ps = I32(p.posp).d[0];
+        kv_len += ps;
+        cp += ps;
+    }
+    const int i = int(gl_WorkGroupID.x), h = int(gl_WorkGroupID.y), kh = h / (p.nh / p.nkv);
+    const int tid = int(gl_LocalInvocationID.x), hd4 = p.hd / 4;
+    const int lim = cp >= 0 ? min(kv_len, cp + i + 1) : kv_len;
+    const int kb = kh * p.cap * hd4;
+    const int lane = tid & 31, cl = tid >> 5;  // 8 clusters of 32
+    const vec4 ql = lane < hd4 ? V4(p.q).d[(h * p.nq + i) * hd4 + lane] : vec4(0.0);
+    float m = -1.0 / 0.0;
+    // every cluster runs the same number of iterations (clustered ops need whole clusters)
+    for (int j0 = 0; j0 < lim; j0 += 8) {
+        const int j = j0 + cl;
+        float s = (j < lim && lane < hd4) ? dot(ql, V4(p.k).d[kb + j * hd4 + lane]) : 0.0;
+        s = subgroupClusteredAdd(s, 32) * p.scale;
+        if (j < lim) {
+            if (lane == 0) sc[j] = s;
+            m = max(m, s);
+        }
+    }
+    m = wg_max(m);  // its barriers also publish sc
+    float sum = 0.0;
+    for (int j = tid; j < lim; j += 256) {
+        const float e = exp(sc[j] - m);
+        sc[j] = e;
+        sum += e;
+    }
+    sum = wg_sum(sum);
+    const int groups = 256 / hd4, g = tid / hd4, l = tid % hd4;
+    if (g < groups) {
+        vec4 acc = vec4(0.0);
+        for (int j = g; j < lim; j += groups) acc += sc[j] * V4(p.v).d[kb + j * hd4 + l];
+        part[g * hd4 + l] = acc;
+    }
+    barrier();
+    const float inv = 1.0 / sum;
+    if (tid < p.hd) {
+        float acc = 0.0;
+        for (int gg = 0; gg < groups; ++gg) acc += part[gg * hd4 + tid / 4][tid & 3];
+        store_q8(p.oq, p.od, uint(i * p.nh * p.hd + h * p.hd + tid), acc * inv);
+    }
+}

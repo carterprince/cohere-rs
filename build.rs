@@ -2,6 +2,10 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-changed=src/kernels.cu");
+    println!("cargo:rerun-if-changed=src/vk/shaders");
+    if std::env::var_os("CARGO_FEATURE_VK").is_some() {
+        vk_shaders();
+    }
     if std::env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
     }
@@ -19,4 +23,44 @@ fn main() {
         .status()
         .expect("run nvcc");
     assert!(st.success(), "nvcc failed");
+}
+
+/// GLSL compute shaders -> SPIR-V with glslc, plus $OUT_DIR/shaders.rs listing them.
+/// gemm_q8 is built once per tile height (rows per invocation RI = 1..8), attention for up to 512
+/// keys and for up to 5120 (attention_long).
+fn vk_shaders() {
+    let out = std::env::var("OUT_DIR").unwrap();
+    let mut list = String::from("pub const SHADERS: &[(&str, &[u8])] = &[\n");
+    let mut names: Vec<_> = std::fs::read_dir("src/vk/shaders").unwrap().map(|e| e.unwrap().path()).collect();
+    names.sort();
+    for p in names {
+        println!("cargo:rerun-if-changed={}", p.display());
+        if p.extension().is_none_or(|x| x != "comp") {
+            continue;
+        }
+        let stem = p.file_stem().unwrap().to_str().unwrap().to_string();
+        let variants: Vec<(String, Vec<String>)> = if stem == "gemm_q8" {
+            (1..=8).map(|r| (format!("gemm_q8_r{r}"), vec![format!("-DRI={r}")])).collect()
+        } else if stem == "attn_multi" {
+            vec![("attn_multi".into(), vec!["-DQPW=8".into(), "-DMAXK=512".into()]), ("attn_multi_long".into(), vec!["-DQPW=1".into(), "-DMAXK=5120".into()])]
+        } else if stem == "attention" {
+            vec![("attention".into(), vec!["-DMAXK=512".into()]), ("attention_long".into(), vec!["-DMAXK=5120".into()])]
+        } else {
+            vec![(stem.clone(), vec![])]
+        };
+        for (name, defs) in variants {
+            let st = Command::new("glslc")
+                .args(["--target-env=vulkan1.3", "-O", "-fshader-stage=compute", "-Isrc/vk/shaders"])
+                .args(&defs)
+                .arg(&p)
+                .arg("-o")
+                .arg(format!("{out}/{name}.spv"))
+                .status()
+                .expect("run glslc");
+            assert!(st.success(), "glslc failed on {}", p.display());
+            list += &format!("    (\"{name}\", include_bytes!(concat!(env!(\"OUT_DIR\"), \"/{name}.spv\"))),\n");
+        }
+    }
+    list += "];\n";
+    std::fs::write(format!("{out}/shaders.rs"), list).unwrap();
 }
