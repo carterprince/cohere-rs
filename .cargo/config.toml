@@ -1,0 +1,4 @@
+# /usr/lib/libcuda.so (32-bit) comes before /usr/lib64 in the -L order; GNU ld skips the
+# incompatible library, rust-lld errors on it.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "link-arg=-fuse-ld=bfd"]

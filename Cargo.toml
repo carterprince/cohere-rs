@@ -1,0 +1,21 @@
+[package]
+name = "cohere-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Cohere Transcribe 2 (GGUF) speech recognition on CUDA, with a push-to-talk dictation daemon"
+license = "Apache-2.0"
+
+[dependencies]
+anyhow = "1.0.105"
+candle-core = { version = "0.11", features = ["cuda"] }
+evdev = "0.13"
+half = "2.7.1"
+hound = "3.5.1"
+libc = "0.2.191"
+rayon = "1.12.0"
+rustfft = "6.4.1"
+serde_json = "1.0.157"
+
+[profile.release]
+debug = false
+codegen-units = 16
