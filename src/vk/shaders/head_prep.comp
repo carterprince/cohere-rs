@@ -2,11 +2,11 @@
 // Heads out of a projection: src rows [n][stride], head hh at column hh * hd. Optional per-head
 // RMSNorm (nw) and NEOX RoPE (cos / sin [pos][hd/2], position pos0 + i). dst [nh][cap][hd] at row
 // dst_pos0 + i. posp (nullable) adds the device-side position to pos0, and to dst_pos0 if posp_dst.
-// Grid (n, nh), workgroup 128 >= hd.
+// Grid (n, nh), workgroup 256 >= hd.
 #include "common.glsl"
-layout(local_size_x = 128) in;
+layout(local_size_x = 256) in;
 layout(push_constant) uniform P { uint64_t src, nw, cs, sn, dst, posp; int stride, hd, pos0, cap, dst_pos0, posp_dst; float eps; } p;
-shared float buf[128];
+shared float buf[256];
 void main() {
     int pos0 = p.pos0, dst_pos0 = p.dst_pos0;
     if (p.posp != 0) {

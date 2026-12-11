@@ -17,11 +17,17 @@ use std::fs::File;
 use std::path::Path;
 
 /// A projection weight [n][k] as int8 + per-32 f32 scales.
+/// Projection weights [n][k]: `q` int8 + `d` f32 per-32 scales, or (q4k) `q` the Q4_K file's 4-bit
+/// values ([n][k/2] bytes, in the file's order) + `d` per 32-value sub-block (scale, min) as an f16
+/// pair ([n][k/32] u32): weight = scale * q - min.
 struct Q8 {
     q: Mem,
     d: Mem,
     n: usize,
     k: usize,
+    q4k: bool,
+    /// Q5_K only: the 5th bit of each value, a u32 mask per 32-value sub-block ([n][k/32]); else 0
+    hb: u64,
 }
 
 /// A q8 activation [rows][k]: int8 values + per-32 scales.
@@ -129,6 +135,8 @@ pub struct Timing {
 pub struct Engine {
     pub ctx: Ctx,
     _weights: Arena,
+    /// GPU memory holding the weights, MiB.
+    pub weight_mib: f64,
     // subsampling
     sub_c: usize,
     conv0_w: Mem,
@@ -218,6 +226,51 @@ impl Gguf {
         let q = self.content.tensor(&mut self.file, name, &Device::Cpu).with_context(|| name.to_string())?;
         Ok(q.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()?)
     }
+    /// Raw Q4_K blocks of the tensors concatenated along `out` (+ rows, cols), if all are Q4_K.
+    /// Q4_K or Q5_K tensors (all one type) concatenated along `out`, unpacked to (low 4 bits of the
+    /// values in Q4_K order, per-sub-block (scale, min) f16 pairs, Q5_K: per-sub-block masks of the
+    /// 5th bits, rows, cols) so the kernels skip decoding the 6-bit scales; None for other types.
+    #[allow(clippy::type_complexity)]
+    fn kq(&mut self, names: &[String]) -> Result<Option<(Vec<u8>, Vec<u32>, Option<Vec<u32>>, usize, usize)>> {
+        let (mut qs, mut sm, mut hb, mut n, mut kk, mut ty) = (vec![], vec![], vec![], 0, 0, None);
+        for name in names {
+            let t = self.content.tensor(&mut self.file, name, &Device::Cpu).with_context(|| name.to_string())?;
+            let (rows, k) = t.shape().dims2()?;
+            let q5 = match t.dtype() {
+                GgmlDType::Q4K => false,
+                GgmlDType::Q5K => true,
+                _ => return Ok(None),
+            };
+            if k % 256 != 0 || ty.is_some_and(|t| t != q5) {
+                return Ok(None);
+            }
+            ty = Some(q5);
+            for b in t.data()?.chunks_exact(if q5 { 176 } else { 144 }) {
+                let (d, dmin) = (half_to_f32(u16::from_le_bytes([b[0], b[1]])), half_to_f32(u16::from_le_bytes([b[2], b[3]])));
+                let s = &b[4..16];
+                for j in 0..8 {
+                    // ggml get_scale_min_k4
+                    let (sc, m) = if j < 4 {
+                        (s[j] & 63, s[j + 4] & 63)
+                    } else {
+                        ((s[j + 4] & 15) | ((s[j - 4] >> 6) << 4), (s[j + 4] >> 4) | ((s[j] >> 6) << 4))
+                    };
+                    let h = |x: f32| half::f16::from_f32(x).to_bits() as u32;
+                    sm.push(h(d * sc as f32) | (h(dmin * m as f32) << 16));
+                }
+                if q5 {
+                    // qh[l] bit j: 5th bit of value l of sub-block j (ggml dequantize_row_q5_K)
+                    let qh = &b[16..48];
+                    for j in 0..8 {
+                        hb.push((0..32).fold(0u32, |a, l| a | (((qh[l] >> j) & 1) as u32) << l));
+                    }
+                }
+                qs.extend_from_slice(&b[if q5 { 48 } else { 16 }..]);
+            }
+            (n, kk) = (n + rows, k);
+        }
+        Ok(Some((qs, sm, ty.unwrap_or(false).then_some(hb), n, kk)))
+    }
     /// Projection weights (torch [out, in] each) concatenated along `out`, as int8 + scales.
     /// Q8_0 tensors are repacked bit-exactly; anything else is dequantized and requantized.
     fn q8(&mut self, names: &[String]) -> Result<(Vec<i8>, Vec<f32>, usize, usize)> {
@@ -296,11 +349,30 @@ impl Up<'_> {
         m.write(v);
         Ok(m)
     }
+    /// Q4_K weights stay 4-bit (raw blocks); anything else becomes int8.
+    fn w(&mut self, g: &mut Gguf, names: &[String]) -> Result<Q8> {
+        if let Some((qs, sm, hb, n, k)) = g.kq(names)? {
+            let q = self.arena.alloc(self.ctx, qs.len())?;
+            q.write(&qs);
+            let d = self.arena.alloc(self.ctx, sm.len() * 4)?;
+            d.write(&sm);
+            let hb = match hb {
+                Some(hb) => {
+                    let m = self.arena.alloc(self.ctx, hb.len() * 4)?;
+                    m.write(&hb);
+                    m.addr
+                }
+                None => 0,
+            };
+            return Ok(Q8 { q, d, n, k, q4k: true, hb });
+        }
+        self.q8(g.q8(names)?)
+    }
     fn q8(&mut self, (qs, ds, n, k): (Vec<i8>, Vec<f32>, usize, usize)) -> Result<Q8> {
         let q = self.arena.alloc(self.ctx, qs.len())?;
         q.write(&qs);
         let d = self.f32(&ds)?;
-        Ok(Q8 { q, d, n, k })
+        Ok(Q8 { q, d, n, k, q4k: false, hb: 0 })
     }
 }
 
@@ -345,7 +417,7 @@ impl Engine {
             dw.push((up.f32(&g.f(&format!("enc.pre_encode.conv.{idw}.weight"))?)?, up.f32(&g.f(&format!("enc.pre_encode.conv.{idw}.bias"))?)?));
             pw.push((up.f32(&g.f(&format!("enc.pre_encode.conv.{ipw}.weight"))?)?, up.f32(&g.f(&format!("enc.pre_encode.conv.{ipw}.bias"))?)?));
         }
-        let pre_out = up.q8(g.q8(&["enc.pre_encode.out.weight".into()])?)?;
+        let pre_out = up.w(&mut g, &["enc.pre_encode.out.weight".into()])?;
         let pre_out_b = up.f32(&g.f("enc.pre_encode.out.bias")?)?;
 
         if g.int(&format!("{e}mlp_bias"))? == 0 {
@@ -358,11 +430,11 @@ impl Engine {
             let b = format!("enc.blocks.{i}");
             let ffn = |g: &mut Gguf, up: &mut Up, pre: &str| -> Result<(Q8, Mem, Mem, Mem, Q8)> {
                 Ok((
-                    up.q8(g.q8(&[format!("{pre}.gate_proj.weight"), format!("{pre}.up_proj.weight")])?)?,
+                    up.w(g, &[format!("{pre}.gate_proj.weight"), format!("{pre}.up_proj.weight")])?,
                     up.f32(&g.f(&format!("{pre}.gate_proj.bias"))?)?,
                     up.f32(&g.f(&format!("{pre}.up_proj.bias"))?)?,
                     up.f32(&g.f(&format!("{pre}.down_proj.bias"))?)?,
-                    up.q8(g.q8(&[format!("{pre}.down_proj.weight")])?)?,
+                    up.w(g, &[format!("{pre}.down_proj.weight")])?,
                 ))
             };
             let (bw, bb) = (g.f(&format!("{b}.conv.bn.weight"))?, g.f(&format!("{b}.conv.bn.bias"))?);
@@ -381,52 +453,52 @@ impl Engine {
                 norm_ff1: up.f32(&g.f(&format!("{b}.norm_ff1.weight"))?)?,
                 ff1: ffn(&mut g, &mut up, &format!("{b}.ff1"))?,
                 norm_attn: up.f32(&g.f(&format!("{b}.norm_attn.weight"))?)?,
-                qkv: up.q8(g.q8(&[format!("{b}.attn.linear_q.weight"), format!("{b}.attn.linear_k.weight"), format!("{b}.attn.linear_v.weight")])?)?,
-                o: up.q8(g.q8(&[format!("{b}.attn.linear_out.weight")])?)?,
+                qkv: up.w(&mut g, &[format!("{b}.attn.linear_q.weight"), format!("{b}.attn.linear_k.weight"), format!("{b}.attn.linear_v.weight")])?,
+                o: up.w(&mut g, &[format!("{b}.attn.linear_out.weight")])?,
                 o_b: up.f32(&g.f(&format!("{b}.attn.linear_out.bias"))?)?,
                 q_norm: up.f32(&g.f(&format!("{b}.attn.q_norm.weight"))?)?,
                 k_norm: up.f32(&g.f(&format!("{b}.attn.k_norm.weight"))?)?,
                 norm_conv: up.f32(&g.f(&format!("{b}.norm_conv.weight"))?)?,
-                pw1: up.q8(g.q8(&[format!("{b}.conv.pointwise1.weight")])?)?,
+                pw1: up.w(&mut g, &[format!("{b}.conv.pointwise1.weight")])?,
                 pw1_b: up.f32(&g.f(&format!("{b}.conv.pointwise1.bias"))?)?,
                 dw_w: up.f32(&dwt)?,
                 dw_b: up.f32(&g.f(&format!("{b}.conv.depthwise.bias"))?)?,
                 bn_alpha: up.f32(&alpha)?,
                 bn_beta: up.f32(&beta)?,
-                pw2: up.q8(g.q8(&[format!("{b}.conv.pointwise2.weight")])?)?,
+                pw2: up.w(&mut g, &[format!("{b}.conv.pointwise2.weight")])?,
                 pw2_b: up.f32(&g.f(&format!("{b}.conv.pointwise2.bias"))?)?,
                 norm_ff2: up.f32(&g.f(&format!("{b}.norm_ff2.weight"))?)?,
                 ff2: ffn(&mut g, &mut up, &format!("{b}.ff2"))?,
             });
         }
         let enc_final = up.f32(&g.f("enc.final_norm.weight")?)?;
-        let enc_dec_proj = up.q8(g.q8(&["enc_dec_proj.weight".into()])?)?;
+        let enc_dec_proj = up.w(&mut g, &["enc_dec_proj.weight".into()])?;
         let enc_hd = g.int(&format!("{e}head_dim"))? as usize;
         let enc_max = g.int(&format!("{e}max_position_embeddings"))? as usize;
         let (ec, es) = rope_tables(g.f32(&format!("{e}rope_theta"))?, enc_hd, enc_max);
         let (enc_cos, enc_sin) = (up.f32(&ec)?, up.f32(&es)?);
 
         let embed = up.f32(&g.f("dec.embed.token.weight")?)?;
-        let head = up.q8(g.q8(&["dec.embed.token.weight".into()])?)?;
+        let head = up.w(&mut g, &["dec.embed.token.weight".into()])?;
         let dec_layers = g.int(&format!("{dd}n_layers"))? as usize;
         let mut dec = Vec::with_capacity(dec_layers);
         for i in 0..dec_layers {
             let b = format!("dec.blocks.{i}");
             dec.push(DecBlock {
                 norm_self: up.f32(&g.f(&format!("{b}.norm_self.weight"))?)?,
-                sqkv: up.q8(g.q8(&[format!("{b}.self_attn.q.weight"), format!("{b}.self_attn.k.weight"), format!("{b}.self_attn.v.weight")])?)?,
-                so: up.q8(g.q8(&[format!("{b}.self_attn.out.weight")])?)?,
+                sqkv: up.w(&mut g, &[format!("{b}.self_attn.q.weight"), format!("{b}.self_attn.k.weight"), format!("{b}.self_attn.v.weight")])?,
+                so: up.w(&mut g, &[format!("{b}.self_attn.out.weight")])?,
                 sq_norm: up.f32(&g.f(&format!("{b}.self_attn.q_norm.weight"))?)?,
                 sk_norm: up.f32(&g.f(&format!("{b}.self_attn.k_norm.weight"))?)?,
                 norm_cross: up.f32(&g.f(&format!("{b}.norm_cross.weight"))?)?,
-                cq: up.q8(g.q8(&[format!("{b}.cross_attn.q.weight")])?)?,
-                ckv: up.q8(g.q8(&[format!("{b}.cross_attn.k.weight"), format!("{b}.cross_attn.v.weight")])?)?,
-                co: up.q8(g.q8(&[format!("{b}.cross_attn.out.weight")])?)?,
+                cq: up.w(&mut g, &[format!("{b}.cross_attn.q.weight")])?,
+                ckv: up.w(&mut g, &[format!("{b}.cross_attn.k.weight"), format!("{b}.cross_attn.v.weight")])?,
+                co: up.w(&mut g, &[format!("{b}.cross_attn.out.weight")])?,
                 cq_norm: up.f32(&g.f(&format!("{b}.cross_attn.q_norm.weight"))?)?,
                 ck_norm: up.f32(&g.f(&format!("{b}.cross_attn.k_norm.weight"))?)?,
                 norm_ff: up.f32(&g.f(&format!("{b}.norm_ff.weight"))?)?,
-                gu: up.q8(g.q8(&[format!("{b}.ffn.gate_proj.weight"), format!("{b}.ffn.up_proj.weight")])?)?,
-                down: up.q8(g.q8(&[format!("{b}.ffn.down_proj.weight")])?)?,
+                gu: up.w(&mut g, &[format!("{b}.ffn.gate_proj.weight"), format!("{b}.ffn.up_proj.weight")])?,
+                down: up.w(&mut g, &[format!("{b}.ffn.down_proj.weight")])?,
             });
         }
         let dec_final = up.f32(&g.f("dec.final_norm.weight")?)?;
@@ -447,7 +519,7 @@ impl Engine {
         let dm = g.int(&format!("{dd}d_model"))? as usize;
         let dec_ff = g.int(&format!("{dd}d_ff"))? as usize;
         let dec_kv_heads = g.int(&format!("{dd}n_kv_heads"))? as usize;
-        if enc_hd > 128 || dec_hd > 128 || enc_hd % 32 != 0 || dec_hd % 32 != 0 {
+        if enc_hd > 256 || dec_hd > 256 || enc_hd % 32 != 0 || dec_hd % 32 != 0 {
             bail!("unsupported head dim");
         }
 
@@ -521,6 +593,7 @@ impl Engine {
             device_name,
             ws: RefCell::new(None),
             decb,
+            weight_mib: weights.bytes() as f64 / (1 << 20) as f64,
             _weights: weights,
             ctx,
         })
@@ -599,15 +672,29 @@ impl Engine {
         let tiles = m.div_ceil(128).max(1);
         let ri = m.div_ceil(16 * tiles).clamp(1, 8);
         let tm = 16 * ri;
-        c.dispatch(
-            &format!("gemm_q8_r{ri}"),
-            ((w.n / 64) as u32, m.div_ceil(tm) as u32, 1),
-            Pc::default().p(x.0).p(x.1).p(w.q.addr).p(w.d.addr).p(out).i(m as i32).i(w.n as i32).i(w.k as i32),
-        );
+        // 8 columns per thread (128-wide tiles) where the width allows: fewer shared-memory reads per dot
+        let base = match (w.q4k, w.hb != 0) {
+            (true, false) => "gemm_q4k",
+            (true, true) => "gemm_q5k",
+            _ => "gemm_q8",
+        };
+        let (wide, tn) = if w.n % 128 == 0 { ("w", 128) } else { ("", 64) };
+        let pc = Pc::default().p(x.0).p(x.1).p(w.q.addr).p(w.d.addr);
+        let pc = if w.q4k { pc.p(w.hb) } else { pc };
+        let pc = pc.p(out).i(m as i32).i(w.n as i32).i(w.k as i32);
+        c.dispatch(&format!("{base}{wide}_r{ri}"), ((w.n / tn) as u32, m.div_ceil(tm) as u32, 1), pc);
     }
     /// Matrix-vector product for up to 8 rows (weights read once).
     fn gemv(&self, c: &Cmd, x: (u64, u64), w: &Q8, out: u64, m: usize) {
         assert!(m <= 8);
+        if w.q4k {
+            c.dispatch(
+                if w.hb != 0 { "gemv_q5k" } else { "gemv_q4k" },
+                (w.n.div_ceil(16) as u32, 1, 1),
+                Pc::default().p(x.0).p(x.1).p(w.q.addr).p(w.d.addr).p(w.hb).p(out).i(w.n as i32).i(w.k as i32).i(m as i32),
+            );
+            return;
+        }
         c.dispatch(
             "gemv_q8",
             (w.n.div_ceil(8) as u32, 1, 1),
@@ -649,7 +736,10 @@ impl Engine {
     fn attention(&self, c: &Cmd, q: u64, k: u64, v: u64, out: A8, nq: usize, nh: usize, nkv: usize, hd: usize, cap: usize, kv_len: usize, causal_past: i32, posp: u64) {
         let scale = (hd as f64).powf(-0.5) as f32;
         let rows = if posp != 0 { cap } else { kv_len };
+        let tiled = nq > 1 && causal_past < 0 && posp == 0 && hd <= 160;
         let (name, grid) = match (nq > 1, rows <= 512) {
+            // unmasked (encoder): keys tiled through shared memory, any length
+            _ if tiled => ("attn_tile", (nq.div_ceil(16) as u32, nh as u32, 1)),
             (true, true) => ("attn_multi", (nq.div_ceil(8) as u32, nh as u32, 1)),
             (true, false) => ("attn_multi_long", (nq as u32, nh as u32, 1)),
             (false, true) => ("attention", (1, nh as u32, 1)),
@@ -681,7 +771,10 @@ impl Engine {
     }
 
     /// Record the encoder over mel [F][L] (already in ws.mel); output: ws.encq (q8 [T][D]).
-    fn record_encode(&self, c: &Cmd, ws: &Ws, l: usize) -> usize {
+    /// Every 8 layers the buffer so far is submitted and recording continues in a fresh one: the
+    /// kernel driver kills a GPU job after ~10 s, which a long clip through the full model can
+    /// reach in one piece when the GPU is clocked down (on battery).
+    fn record_encode<'a>(&'a self, c: &mut Cmd<'a>, ws: &Ws, l: usize) -> Result<usize> {
         c.tag("enc.");
         let (f, ch) = (self.mel.n_mels, self.sub_c);
         let (mut h, mut w) = (sub_len(l), sub_len(f));
@@ -720,7 +813,7 @@ impl Engine {
         self.add_rms(c, ws.x.addr, 0, self.pre_out_b.addr, 1.0, self.enc[0].norm_ff1.addr, ws.h, t, d, eps);
 
         let rope = Some((self.enc_cos.addr, self.enc_sin.addr, 0));
-        let ffn = |fw: &(Q8, Mem, Mem, Mem, Q8)| {
+        let ffn = |c: &Cmd, fw: &(Q8, Mem, Mem, Mem, Q8)| {
             self.gemm(c, ws.h.row(0, d), &fw.0, ws.big.addr, t); // [T][2 ff]
             c.dispatch(
                 "swiglu_q8",
@@ -740,7 +833,12 @@ impl Engine {
             self.gemm(c, ws.s.row(0, ff), &fw.4, ws.y.addr, t);
         };
         for (bi, b) in self.enc.iter().enumerate() {
-            ffn(&b.ff1);
+            if bi > 0 && bi % 8 == 0 {
+                std::mem::replace(c, self.ctx.cmd()?).run()?;
+                c.tag("enc.");
+            }
+            let c = &*c;
+            ffn(c, &b.ff1);
             self.add_rms(c, ws.x.addr, ws.y.addr, b.ff1.3.addr, self.ffn_scale, b.norm_attn.addr, ws.h, t, d, eps);
             // attention
             self.gemm(c, ws.h.row(0, d), &b.qkv, ws.big.addr, t); // [T][3d]
@@ -771,14 +869,14 @@ impl Engine {
             );
             self.gemm(c, ws.g.row(0, d), &b.pw2, ws.y.addr, t);
             self.add_rms(c, ws.x.addr, ws.y.addr, b.pw2_b.addr, 1.0, b.norm_ff2.addr, ws.h, t, d, eps);
-            ffn(&b.ff2);
+            ffn(c, &b.ff2);
             let next = self.enc.get(bi + 1).map(|nb| nb.norm_ff1.addr).unwrap_or(self.enc_final.addr);
             self.add_rms(c, ws.x.addr, ws.y.addr, b.ff2.3.addr, self.ffn_scale, next, ws.h, t, d, eps);
         }
         // project to the decoder width and quantize for the cross K/V projections
         self.gemm(c, ws.h.row(0, d), &self.enc_dec_proj, ws.encd.addr, t);
         c.dispatch("quant_q8", Self::elems(t * self.dd), Pc::default().p(ws.encd.addr).p(ws.encq.q.addr).p(ws.encq.d.addr).i((t * self.dd) as i32));
-        t
+        Ok(t)
     }
 
     /// Cross K/V per decoder layer: [nh][T][hd] (k with its RMSNorm).
@@ -818,7 +916,9 @@ impl Engine {
         let qkv_w = (nh + 2 * nkv) * hd;
         for (li, b) in self.dec.iter().enumerate() {
             let (kc, vc) = db.cache[li];
+            if step { c.tag("step.sqkv_"); }
             mm(db.h.row(0, dm), &b.sqkv, db.qkv.addr);
+            if step { c.tag("step."); }
             self.head_prep(c, db.qkv.addr, qkv_w, n, nh, hd, b.sq_norm.addr, eps, rope, db.q.addr, n, 0, posp);
             self.head_prep(c, db.qkv.at(nh * hd * 4), qkv_w, n, nkv, hd, b.sk_norm.addr, eps, rope, kc.addr, cap, 0, posp);
             self.head_prep(c, db.qkv.at((nh + nkv) * hd * 4), qkv_w, n, nkv, hd, 0, eps, None, vc.addr, cap, 0, posp);
@@ -829,18 +929,26 @@ impl Engine {
             } else {
                 self.attention(c, db.q.addr, kc.addr, vc.addr, db.att, n, nh, nkv, hd, cap, n, 0, 0);
             }
+            if step { c.tag("step.so_"); }
             mm(db.att.row(0, nh * hd), &b.so, db.y.addr);
+            if step { c.tag("step."); }
             self.add_rms(c, db.x.addr, db.y.addr, 0, 1.0, b.norm_cross.addr, db.h, n, dm, eps);
             // cross-attention
+            if step { c.tag("step.cq_"); }
             mm(db.h.row(0, dm), &b.cq, db.cq.addr);
+            if step { c.tag("step."); }
             self.head_prep(c, db.cq.addr, nh * hd, n, nh, hd, b.cq_norm.addr, eps, None, db.q.addr, n, 0, 0);
             let (ck, cv) = ws.cross[li];
             self.attention(c, db.q.addr, ck.addr, cv.addr, db.att, n, nh, nh, hd, t_enc, t_enc, -1, 0);
+            if step { c.tag("step.co_"); }
             mm(db.att.row(0, nh * hd), &b.co, db.y.addr);
+            if step { c.tag("step."); }
             self.add_rms(c, db.x.addr, db.y.addr, 0, 1.0, b.norm_ff.addr, db.h, n, dm, eps);
             // MLP
             let ff = self.dec_ff;
+            if step { c.tag("step.gu_"); }
             mm(db.h.row(0, dm), &b.gu, db.gu.addr);
+            if step { c.tag("step."); }
             c.dispatch(
                 "swiglu_q8",
                 Self::elems(n * ff),
@@ -856,12 +964,16 @@ impl Engine {
                     .i(n as i32)
                     .i(ff as i32),
             );
+            if step { c.tag("step.down_"); }
             mm(db.s.row(0, ff), &b.down, db.y.addr);
+            if step { c.tag("step."); }
             let next = self.dec.get(li + 1).map(|nb| nb.norm_self.addr).unwrap_or(self.dec_final.addr);
             self.add_rms(c, db.x.addr, db.y.addr, 0, 1.0, next, db.h, n, dm, eps);
         }
         // logits of the last row only
+        c.tag(if step { "step.head_" } else { "prefill.head_" });
         self.gemv(c, db.h.row(n - 1, dm), &self.head, db.logits.addr, 1);
+        c.tag(if step { "step." } else { "prefill." });
         c.dispatch(
             "argmax_step",
             (1, 1, 1),
@@ -885,7 +997,8 @@ impl Engine {
         db.pos.write(&[(n0 - 1) as i32]);
 
         let c = self.ctx.cmd()?;
-        let t = self.record_encode(&c, &ws, l);
+        let mut c = c;
+        let t = self.record_encode(&mut c, &ws, l)?;
         if t > ws.t_cap {
             bail!("encoder length {t} exceeds workspace {}", ws.t_cap);
         }

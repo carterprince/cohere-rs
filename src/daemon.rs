@@ -22,7 +22,7 @@ const HOTKEY: KeyCode = KeyCode::KEY_F14;
 const CANCEL: KeyCode = KeyCode::KEY_ESC;
 const MIN_AUDIO_S: f64 = 0.25;
 /// Dictations kept in the history directory (16 kHz WAV + transcript each), oldest deleted first.
-const HISTORY_KEEP: usize = 100;
+const HISTORY_KEEP: usize = 300;
 
 enum Ev {
     Down(KeyCode),

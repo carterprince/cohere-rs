@@ -670,7 +670,9 @@ impl Model {
             None => (A::P(0), A::P(0), 0),
         };
         let args = [src.0, src.1, A::I(hd as i32), self.opt(norm)?, A::F(eps), cs, sn, A::I(pos0 as i32), self.p(dst)?, A::I(cap as i32), A::I(dst_pos0 as i32), self.opt(posp)?, A::I((cap > 1) as i32)];
-        self.k.launch("head_prep", (n as u32, nh as u32, 1), 128, 0, &args)
+        let block = hd.div_ceil(32).max(4) * 32; // one thread per dim (kernel limit 256)
+        assert!(block <= 256, "head dim {hd} > 256");
+        self.k.launch("head_prep", (n as u32, nh as u32, 1), block as u32, 0, &args)
     }
     #[allow(clippy::too_many_arguments)]
     fn attention(&self, q: &Tensor, k: &Tensor, v: &Tensor, out: &Tensor, nq: usize, nh: usize, nkv: usize, hd: usize, cap: usize, kv_len: usize, causal_past: i32) -> Result<()> {
@@ -814,7 +816,7 @@ impl Model {
 
         // Prefill, then single-token steps that read the previous argmax straight from the GPU.
         // The host checks for eos every `chunk` steps; steps past eos are discarded.
-        let chunk = 4;
+        let chunk = 2; // eos checked every 2 steps: fastest in the Dec 10 ablation (1 ties, 4+ slower)
         let prompt_ids = Tensor::new(prompt, &self.dev)?;
         let bufs = |n: usize| -> Result<StepBufs> {
             Ok(StepBufs {

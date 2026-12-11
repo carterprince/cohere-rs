@@ -39,8 +39,28 @@ fn vk_shaders() {
             continue;
         }
         let stem = p.file_stem().unwrap().to_str().unwrap().to_string();
-        let variants: Vec<(String, Vec<String>)> = if stem == "gemm_q8" {
-            (1..=8).map(|r| (format!("gemm_q8_r{r}"), vec![format!("-DRI={r}")])).collect()
+        let variants: Vec<(String, Vec<String>)> = if stem == "gemm_q8" || stem == "gemm_q4k" {
+            // gemm_q4k.comp also builds the Q5_K kernels (-DQ5)
+            let kinds: Vec<(String, Vec<String>)> =
+                if stem == "gemm_q4k" { vec![(stem.clone(), vec![]), ("gemm_q5k".into(), vec!["-DQ5".into()])] } else { vec![(stem.clone(), vec![])] };
+            kinds
+                .into_iter()
+                .flat_map(|(s, d)| {
+                    (1..=8).flat_map(move |r| {
+                        let mut a = d.clone();
+                        a.push(format!("-DRI={r}"));
+                        let mut b = a.clone();
+                        b.push("-DCN=8".into());
+                        [(format!("{s}_r{r}"), a), (format!("{s}w_r{r}"), b)]
+                    })
+                })
+                .collect()
+        } else if stem == "gemv_q4k" {
+            vec![("gemv_q4k".into(), vec![]), ("gemv_q5k".into(), vec!["-DQ5".into()])]
+        } else if stem == "attn_tile" {
+            vec![("attn_tile".into(), vec!["-DQPW=16".into()])]
+        } else if stem == "gemv_q8" {
+            vec![(stem.clone(), vec!["-DR=1".into()])]
         } else if stem == "attn_multi" {
             vec![("attn_multi".into(), vec!["-DQPW=8".into(), "-DMAXK=512".into()]), ("attn_multi_long".into(), vec!["-DQPW=1".into(), "-DMAXK=5120".into()])]
         } else if stem == "attention" {

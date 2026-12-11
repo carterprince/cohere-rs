@@ -1,0 +1,65 @@
+#version 460
+// y[M][N] = x . W^T for a few rows (M <= 8). W: 4-bit values [N][K/2] bytes in Q4_K order (per 64
+// values, 32 bytes: low nibbles = values 0..31, high = 32..63) + per 32-value sub-block (scale, min)
+// as f16 pairs [N][K/32]; x q8 ([M][K] + [M][K/32]). A sub-block's dot with q8 activations is
+// dx * (scale * sum(q * xq) - min * sum(xq)).
+// Workgroup 256 = 16 output columns x 16 invocations; each invocation takes whole 64-value chunks
+// (32 bytes of weights, both nibbles). dx and dx * sum(xq) per activation block are computed once
+// per workgroup into shared memory.
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 256) in;
+// Q5: Q5_K, plus hb: per sub-block u32 masks of the values' 5th bits [N][K/32].
+layout(push_constant) uniform P { uint64_t qx, dx, qw, sw, hb, o; int N, K, M; } p;
+const int MAXKB = 128;  // K <= 4096
+shared float sdx[8][MAXKB];
+shared float ssum[8][MAXKB];
+
+int dot16(uvec4 a, uvec4 b) {
+    int s = dotPacked4x8EXT(int(a.x), int(b.x));
+    s = dotPacked4x8AccSatEXT(int(a.y), int(b.y), s);
+    s = dotPacked4x8AccSatEXT(int(a.z), int(b.z), s);
+    return dotPacked4x8AccSatEXT(int(a.w), int(b.w), s);
+}
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x), l = tid & 15;
+    const int n = int(gl_WorkGroupID.x) * 16 + (tid >> 4);
+    const int K16 = p.K / 16, KB = p.K / 32, KC = p.K / 64;
+    for (int e = tid; e < p.M * KB; e += 256) {
+        const int m = e / KB, b = e % KB;
+        const uvec4 a0 = U4(p.qx).d[m * K16 + 2 * b], a1 = U4(p.qx).d[m * K16 + 2 * b + 1];
+        const float d = F32(p.dx).d[m * KB + b];
+        sdx[m][b] = d;
+        ssum[m][b] = d * float(dot16(a0, uvec4(0x01010101u)) + dot16(a1, uvec4(0x01010101u)));
+    }
+    barrier();
+    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    if (n < p.N) {
+        for (int c = l; c < KC; c += 16) {
+            const uvec2 smp = U32x2(p.sw).d[n * (KB / 2) + c];
+            const vec2 sm0 = unpackHalf2x16(smp.x), sm1 = unpackHalf2x16(smp.y);
+            const uvec4 q0 = U4(p.qw).d[n * (K16 / 2) + 2 * c], q1 = U4(p.qw).d[n * (K16 / 2) + 2 * c + 1];
+#ifdef Q5
+            const uvec2 hm = U32x2(p.hb).d[n * (KB / 2) + c];
+            const uvec4 l0 = (q0 & 0x0F0F0F0Fu) | hb_spread(hm.x), l1 = (q1 & 0x0F0F0F0Fu) | hb_spread(hm.x >> 16);
+            const uvec4 h0 = ((q0 >> 4) & 0x0F0F0F0Fu) | hb_spread(hm.y), h1 = ((q1 >> 4) & 0x0F0F0F0Fu) | hb_spread(hm.y >> 16);
+#else
+            const uvec4 l0 = q0 & 0x0F0F0F0Fu, l1 = q1 & 0x0F0F0F0Fu;
+            const uvec4 h0 = (q0 >> 4) & 0x0F0F0F0Fu, h1 = (q1 >> 4) & 0x0F0F0F0Fu;
+#endif
+            const int b0 = 2 * c, b1 = 2 * c + 1;
+            for (int m = 0; m < p.M; ++m) {
+                const int xo = m * K16 + 4 * c;
+                const int s0 = dot16(U4(p.qx).d[xo], l0) + dot16(U4(p.qx).d[xo + 1], l1);
+                const int s1 = dot16(U4(p.qx).d[xo + 2], h0) + dot16(U4(p.qx).d[xo + 3], h1);
+                acc[m] += sdx[m][b0] * sm0.x * float(s0) + sdx[m][b1] * sm1.x * float(s1)
+                        - sm0.y * ssum[m][b0] - sm1.y * ssum[m][b1];
+            }
+        }
+    }
+    for (int m = 0; m < p.M; ++m) {
+        const float s = subgroupClusteredAdd(acc[m], 16);
+        if (l == 0 && n < p.N) F32(p.o).d[m * p.N + n] = s;
+    }
+}

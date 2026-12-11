@@ -1,64 +1,117 @@
 #version 460
 // out[M][N] (f32) = X . W^T with both operands int8 per 32-block (scale per block):
 //   out[m][n] = sum_b dx[m][b] * dw[n][b] * dot(qx[m][b], qw[n][b])
-// qx: [M][K/4] uint (4 x int8), dx: [M][K/32]; qw: [N][K/4], dw: [N][K/32]. N % 64 == 0, K % 64 == 0.
-// Workgroup 256 threads -> TM x 64 output tile; thread (tx, ty) owns rows ty + 16 i and columns
-// tx + 16 j (strided, so a wave's shared-memory reads are contiguous or broadcast). Two K blocks
-// (64 values) per stage.
+// qx: [M][K/4] uint (4 x int8), dx: [M][K/32]; qw: [N][K/4], dw: [N][K/32]. N % TN == 0, K % 64 == 0.
+// Workgroup 256 threads -> TM x TN output tile; thread (tx, ty) owns rows ty + 16 i and columns
+// tx + 16 j (strided, so a wave's shared-memory reads are contiguous or broadcast). SB K blocks per
+// stage (a partial last stage is zero-filled); the next stage's global loads are in flight during
+// this one's math. CN columns per thread (4 or 8).
 #include "common.glsl"
 #extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
 layout(local_size_x = 256) in;
 #ifndef RI
 #define RI 8 // rows per thread; TM = 16 * RI (variants: build.rs)
 #endif
-const int TM = 16 * RI;
+#ifndef CN
+#define CN 4 // columns per thread; TN = 16 * CN
+#endif
+#ifndef LOOP
+#define LOOP 1
+#endif
+#ifndef SB
+#define SB 4
+#endif
+const int TM = 16 * RI, TN = 16 * CN;
+const int XN = (TM * 2 * SB + 255) / 256, WN = (TN * 2 * SB + 255) / 256;
+const int DXN = (TM * SB + 255) / 256, DWN = (TN * SB + 255) / 256;
 layout(push_constant) uniform P { uint64_t qx_, dx_, qw_, dw_, o_; int M, N, K; } p;
 
-shared uvec4 sx[4][TM]; // [uvec4 within the 64-byte stage][row]
-shared uvec4 sw[4][64];
-shared float sdx[2][TM];
-shared float sdw[2][64];
+shared uvec4 sx[2 * SB][TM]; // [2 * block + half][row]
+shared uvec4 sw[2 * SB][TN];
+shared float sdx[SB][TM];
+shared float sdw[SB][TN];
 
 void main() {
     const int tid = int(gl_LocalInvocationID.x);
     const int tx = tid & 15, ty = tid >> 4;
-    const int m0 = int(gl_WorkGroupID.y) * TM, n0 = int(gl_WorkGroupID.x) * 64;
+    const int m0 = int(gl_WorkGroupID.y) * TM, n0 = int(gl_WorkGroupID.x) * TN;
     const int KU4 = p.K / 16, KB = p.K / 32;
-    float acc[RI][4];
-    for (int i = 0; i < RI; ++i) for (int j = 0; j < 4; ++j) acc[i][j] = 0.0;
-    // Global -> register prefetch of the next stage while the current one is computed.
-    // X tile: TM rows x 4 uvec4 -> RI/2 (rounded up) uvec4 per invocation; W tile: 1 uvec4.
-    const int XN = (TM * 4 + 255) / 256;
-    uvec4 px[XN];
-    float pdx = 0.0, pdw = 0.0;
-    uvec4 pw;
-    // stage loader: invocation e (< TM*4) loads row e>>2, uvec4 e&3 of X; tid -> W row tid>>2
+    float acc[RI][CN];
+    for (int i = 0; i < RI; ++i) for (int j = 0; j < CN; ++j) acc[i][j] = 0.0;
+    uvec4 px[XN], pw[WN];
+    float pdx[DXN], pdw[DWN];
+    // entry e: row e / (2 SB), uvec4 e % (2 SB) of the tile; scales: row e / SB, block e % SB
+    // Loads are unconditional (indices clamped) and out-of-range values are zeroed only when stored
+    // to shared memory: a select right after a load would make the compiler wait for it there.
     #define LOAD(k0) { \
         for (int u = 0; u < XN; ++u) { \
-            const int e = tid + 256 * u, r = e >> 2, c = e & 3, m = m0 + r; \
-            px[u] = (e < TM * 4 && m < p.M) ? U4(p.qx_).d[m * KU4 + (k0) / 16 + c] : uvec4(0); \
+            const int e = tid + 256 * u, c = (k0) / 16 + e % (2 * SB), m = m0 + e / (2 * SB); \
+            px[u] = U4(p.qx_).d[min(m, p.M - 1) * KU4 + min(c, KU4 - 1)]; \
         } \
-        pw = U4(p.qw_).d[(n0 + (tid >> 2)) * KU4 + (k0) / 16 + (tid & 3)]; \
-        if (tid < TM * 2) { const int r = tid >> 1, bb = tid & 1; \
-            pdx = m0 + r < p.M ? F32(p.dx_).d[(m0 + r) * KB + (k0) / 32 + bb] : 0.0; } \
-        if (tid < 128) { const int r = tid >> 1, bb = tid & 1; \
-            pdw = F32(p.dw_).d[(n0 + r) * KB + (k0) / 32 + bb]; } \
+        for (int u = 0; u < WN; ++u) { \
+            const int e = min(tid + 256 * u, TN * 2 * SB - 1), c = (k0) / 16 + e % (2 * SB); \
+            pw[u] = U4(p.qw_).d[(n0 + e / (2 * SB)) * KU4 + min(c, KU4 - 1)]; \
+        } \
+        for (int u = 0; u < DXN; ++u) { \
+            const int e = tid + 256 * u, m = m0 + e / SB, b = (k0) / 32 + e % SB; \
+            pdx[u] = F32(p.dx_).d[min(m, p.M - 1) * KB + min(b, KB - 1)]; \
+        } \
+        for (int u = 0; u < DWN; ++u) { \
+            const int e = min(tid + 256 * u, TN * SB - 1), b = (k0) / 32 + e % SB; \
+            pdw[u] = F32(p.dw_).d[(n0 + e / SB) * KB + min(b, KB - 1)]; \
+        } \
     }
     LOAD(0)
-    for (int k0 = 0; k0 < p.K; k0 += 64) {
+    for (int k0 = 0; k0 < p.K; k0 += 32 * SB) {
+        // zero rows past M and blocks past K (dx = 0 suffices for rows; values too, for the K tail)
         for (int u = 0; u < XN; ++u) {
             const int e = tid + 256 * u;
-            if (e < TM * 4) sx[e & 3][e >> 2] = px[u];
+            if (e < TM * 2 * SB) sx[e % (2 * SB)][e / (2 * SB)] = k0 / 16 + e % (2 * SB) < KU4 ? px[u] : uvec4(0);
         }
-        sw[tid & 3][tid >> 2] = pw;
-        if (tid < TM * 2) sdx[tid & 1][tid >> 1] = pdx;
-        if (tid < 128) sdw[tid & 1][tid >> 1] = pdw;
+        for (int u = 0; u < WN; ++u) {
+            const int e = tid + 256 * u;
+            if (e < TN * 2 * SB) sw[e % (2 * SB)][e / (2 * SB)] = k0 / 16 + e % (2 * SB) < KU4 ? pw[u] : uvec4(0);
+        }
+        for (int u = 0; u < DXN; ++u) {
+            const int e = tid + 256 * u;
+            if (e < TM * SB) sdx[e % SB][e / SB] = m0 + e / SB < p.M && k0 / 32 + e % SB < KB ? pdx[u] : 0.0;
+        }
+        for (int u = 0; u < DWN; ++u) {
+            const int e = tid + 256 * u;
+            if (e < TN * SB) sdw[e % SB][e / SB] = k0 / 32 + e % SB < KB ? pdw[u] : 0.0;
+        }
         barrier();
-        if (k0 + 64 < p.K) LOAD(k0 + 64)
-        for (int bb = 0; bb < 2; ++bb) {
-            uvec4 b0[4], b1[4];
-            float db[4];
-            for (int j = 0; j < 4; ++j) {
+        if (k0 + 32 * SB < p.K) LOAD(k0 + 32 * SB)
+#if LOOP == 1  // activations held per row block, weights streamed per column
+        [[dont_unroll]] for (int bb = 0; bb < SB; ++bb) {
+            uvec4 a0[RI], a1[RI];
+            float da[RI];
+            for (int i = 0; i < RI; ++i) {
+                a0[i] = sx[2 * bb][ty + 16 * i]; a1[i] = sx[2 * bb + 1][ty + 16 * i];
+                da[i] = sdx[bb][ty + 16 * i];
+            }
+            for (int j = 0; j < CN; ++j) {
+                const uvec4 b0 = sw[2 * bb][tx + 16 * j], b1 = sw[2 * bb + 1][tx + 16 * j];
+                const float db = sdw[bb][tx + 16 * j];
+                for (int i = 0; i < RI; ++i) {
+                    int s = dotPacked4x8EXT(int(a0[i].x), int(b0.x));
+                    s = dotPacked4x8AccSatEXT(int(a0[i].y), int(b0.y), s);
+                    s = dotPacked4x8AccSatEXT(int(a0[i].z), int(b0.z), s);
+                    s = dotPacked4x8AccSatEXT(int(a0[i].w), int(b0.w), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].x), int(b1.x), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].y), int(b1.y), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].z), int(b1.z), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].w), int(b1.w), s);
+                    acc[i][j] += float(s) * (da[i] * db);
+                }
+            }
+        }
+#else
+        for (int bb = 0; bb < SB; ++bb) {
+            uvec4 b0[CN], b1[CN];
+            float db[CN];
+            for (int j = 0; j < CN; ++j) {
                 b0[j] = sw[2 * bb][tx + 16 * j];
                 b1[j] = sw[2 * bb + 1][tx + 16 * j];
                 db[j] = sdw[bb][tx + 16 * j];
@@ -66,9 +119,8 @@ void main() {
             for (int i = 0; i < RI; ++i) {
                 const uvec4 a0 = sx[2 * bb][ty + 16 * i], a1 = sx[2 * bb + 1][ty + 16 * i];
                 const float da = sdx[bb][ty + 16 * i];
-                for (int j = 0; j < 4; ++j) {
-                    int s = 0;
-                    s = dotPacked4x8AccSatEXT(int(a0.x), int(b0[j].x), s);
+                for (int j = 0; j < CN; ++j) {
+                    int s = dotPacked4x8EXT(int(a0.x), int(b0[j].x));
                     s = dotPacked4x8AccSatEXT(int(a0.y), int(b0[j].y), s);
                     s = dotPacked4x8AccSatEXT(int(a0.z), int(b0[j].z), s);
                     s = dotPacked4x8AccSatEXT(int(a0.w), int(b0[j].w), s);
@@ -80,11 +132,12 @@ void main() {
                 }
             }
         }
+#endif
         barrier();
     }
     for (int i = 0; i < RI; ++i) {
         const int m = m0 + ty + 16 * i;
         if (m >= p.M) continue;
-        for (int j = 0; j < 4; ++j) F32(p.o_).d[m * p.N + n0 + tx + 16 * j] = acc[i][j];
+        for (int j = 0; j < CN; ++j) F32(p.o_).d[m * p.N + n0 + tx + 16 * j] = acc[i][j];
     }
 }

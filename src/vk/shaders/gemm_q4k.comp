@@ -1,0 +1,177 @@
+#version 460
+// out[M][N] (f32) = X . W^T, X int8 per 32-block. W: 4-bit values [N][K/2] bytes in Q4_K order (32
+// bytes per 64 values: low nibbles = values 0..31, high = 32..63) + per 32-value sub-block (scale,
+// min) as f16 pairs [N][K/32] (unpacked from Q4_K at load). A sub-block is scale * q - min, so per
+// block b:  out[m][n] += dx[m][b] * (scale[n][b] * dot(qx[m][b], q[n][b]) - min[n][b] * sum(qx[m][b]))
+// TM x TN tile per workgroup; thread (tx, ty) owns rows ty + 16 i, columns tx + 16 j. Each stage
+// covers SB 32-value blocks of K (next stage's global loads in flight during this one's math); the
+// 4-bit tile is unpacked to int8 in shared memory. N % TN == 0, K % (32 * SB) == 0.
+#include "common.glsl"
+#extension GL_EXT_integer_dot_product : require
+#extension GL_EXT_control_flow_attributes : require
+layout(local_size_x = 256) in;
+#ifndef RI
+#define RI 8
+#endif
+#ifndef CN
+#define CN 4
+#endif
+#ifndef LOOP
+#define LOOP 1
+#endif
+#ifndef SB
+#define SB 4
+#endif
+const int TM = 16 * RI, TN = 16 * CN;
+const int XN = (TM * 2 * SB + 255) / 256;  // activation uvec4 per thread per stage
+const int WN = (TN * SB + 255) / 256;      // packed weight uvec4 per thread per stage
+const int DN = (TM * SB + 255) / 256;      // activation scales per thread per stage
+const int PN = (TN * SB / 2 + 255) / 256;  // weight (scale, min) pairs-of-blocks per thread per stage
+// Q5: Q5_K, plus hb_: per sub-block u32 masks of the values' 5th bits [N][K/32].
+layout(push_constant) uniform P { uint64_t qx_, dx_, qw_, sw_, hb_, o_; int M, N, K; } p;
+
+shared uvec4 sx[2 * SB][TM];  // [2 * block + half][row]
+shared uvec4 sw[2 * SB][TN];
+shared float sdx[SB][TM];
+shared float ssa[SB][TM];     // dx * sum(qx) per block and row
+shared vec2 ssm[SB][TN];      // (scale, min) per block and column
+
+void main() {
+    const int tid = int(gl_LocalInvocationID.x);
+    const int tx = tid & 15, ty = tid >> 4;
+    const int m0 = int(gl_WorkGroupID.y) * TM, n0 = int(gl_WorkGroupID.x) * TN;
+    const int KU4 = p.K / 16, KB = p.K / 32, RB = p.K / 32;  // RB: uvec4 of 4-bit values per weight row
+    float acc[RI][CN];
+    for (int i = 0; i < RI; ++i) for (int j = 0; j < CN; ++j) acc[i][j] = 0.0;
+    uvec4 px[XN], pw[WN];
+#ifdef Q5
+    uvec2 ph[WN];  // 5th-bit masks of the two sub-blocks of each pw entry's 64-value chunk
+#endif
+    float pdx[DN];
+    uvec2 psm[PN];
+    // X entry e (< TM * 2 * SB): row e / (2 SB), uvec4 e % (2 SB). W entry e (< TN * SB): row e / SB,
+    // uvec4 e % SB (64-value chunk >> 1, half & 1). Scales entry e (< TN * SB / 2): row e / (SB / 2),
+    // chunk e % (SB / 2) (its two blocks' f16 pairs).
+#ifdef Q5
+    #define LOADH(k0) for (int u = 0; u < WN; ++u) { const int e = tid + 256 * u; \
+            if (e < TN * SB) ph[u] = U32x2(p.hb_).d[((n0 + e / SB) * KB + (k0) / 32 + 2 * ((e % SB) >> 1)) / 2]; }
+#else
+    #define LOADH(k0)
+#endif
+    #define LOAD(k0) { \
+        for (int u = 0; u < XN; ++u) { \
+            const int e = tid + 256 * u, r = e / (2 * SB), c = e % (2 * SB), m = m0 + r; \
+            px[u] = U4(p.qx_).d[min(m, p.M - 1) * KU4 + (k0) / 16 + c]; \
+        } \
+        for (int u = 0; u < WN; ++u) { const int e = tid + 256 * u; \
+            if (e < TN * SB) pw[u] = U4(p.qw_).d[(n0 + e / SB) * RB + (k0) / 32 + e % SB]; } \
+        LOADH(k0) \
+        for (int u = 0; u < DN; ++u) { const int e = tid + 256 * u, r = e / SB, b = e % SB; \
+            pdx[u] = F32(p.dx_).d[min(m0 + r, p.M - 1) * KB + (k0) / 32 + b]; } \
+        for (int u = 0; u < PN; ++u) { const int e = tid + 256 * u; \
+            if (e < TN * SB / 2) psm[u] = U32x2(p.sw_).d[((n0 + e / (SB / 2)) * KB + (k0) / 32) / 2 + e % (SB / 2)]; } \
+    }
+    LOAD(0)
+    for (int k0 = 0; k0 < p.K; k0 += 32 * SB) {
+        for (int u = 0; u < XN; ++u) {
+            const int e = tid + 256 * u;
+            if (e < TM * 2 * SB) sx[e % (2 * SB)][e / (2 * SB)] = px[u];
+        }
+        for (int u = 0; u < DN; ++u) {
+            const int e = tid + 256 * u;
+            if (e < TM * SB) sdx[e % SB][e / SB] = m0 + e / SB < p.M ? pdx[u] : 0.0;  // rows past M: dx = 0
+        }
+        for (int u = 0; u < WN; ++u) {
+            const int e = tid + 256 * u, r = e / SB, w = e % SB, c = w >> 1, h = w & 1;
+            if (e < TN * SB) {
+#ifdef Q5
+                sw[4 * c + h][r] = (pw[u] & 0x0F0F0F0Fu) | hb_spread(ph[u].x >> (16 * h));
+                sw[4 * c + 2 + h][r] = ((pw[u] >> 4) & 0x0F0F0F0Fu) | hb_spread(ph[u].y >> (16 * h));
+#else
+                sw[4 * c + h][r] = pw[u] & 0x0F0F0F0Fu;             // block 2c
+                sw[4 * c + 2 + h][r] = (pw[u] >> 4) & 0x0F0F0F0Fu;  // block 2c + 1
+#endif
+            }
+        }
+        for (int u = 0; u < PN; ++u) {
+            const int e = tid + 256 * u, r = e / (SB / 2), c = e % (SB / 2);
+            if (e < TN * SB / 2) {
+                ssm[2 * c][r] = unpackHalf2x16(psm[u].x);
+                ssm[2 * c + 1][r] = unpackHalf2x16(psm[u].y);
+            }
+        }
+        barrier();
+        // dx * sum(qx) per (block, row), from shared memory
+        for (int e = tid; e < TM * SB; e += 256) {
+            const int b = e / TM, r = e % TM;
+            const uvec4 a0 = sx[2 * b][r], a1 = sx[2 * b + 1][r];
+            int sa = dotPacked4x8EXT(int(a0.x), 0x01010101);
+            sa = dotPacked4x8AccSatEXT(int(a0.y), 0x01010101, sa);
+            sa = dotPacked4x8AccSatEXT(int(a0.z), 0x01010101, sa);
+            sa = dotPacked4x8AccSatEXT(int(a0.w), 0x01010101, sa);
+            sa = dotPacked4x8AccSatEXT(int(a1.x), 0x01010101, sa);
+            sa = dotPacked4x8AccSatEXT(int(a1.y), 0x01010101, sa);
+            sa = dotPacked4x8AccSatEXT(int(a1.z), 0x01010101, sa);
+            sa = dotPacked4x8AccSatEXT(int(a1.w), 0x01010101, sa);
+            ssa[b][r] = sdx[b][r] * float(sa);
+        }
+        barrier();
+        if (k0 + 32 * SB < p.K) LOAD(k0 + 32 * SB)
+#if LOOP == 1  // activations held per row block, weights streamed per column
+        [[dont_unroll]] for (int bb = 0; bb < SB; ++bb) {
+            uvec4 a0[RI], a1[RI];
+            float da[RI], dsa[RI];
+            for (int i = 0; i < RI; ++i) {
+                a0[i] = sx[2 * bb][ty + 16 * i]; a1[i] = sx[2 * bb + 1][ty + 16 * i];
+                da[i] = sdx[bb][ty + 16 * i]; dsa[i] = ssa[bb][ty + 16 * i];
+            }
+            for (int j = 0; j < CN; ++j) {
+                const uvec4 b0 = sw[2 * bb][tx + 16 * j], b1 = sw[2 * bb + 1][tx + 16 * j];
+                const vec2 sm = ssm[bb][tx + 16 * j];
+                for (int i = 0; i < RI; ++i) {
+                    int s = dotPacked4x8EXT(int(a0[i].x), int(b0.x));
+                    s = dotPacked4x8AccSatEXT(int(a0[i].y), int(b0.y), s);
+                    s = dotPacked4x8AccSatEXT(int(a0[i].z), int(b0.z), s);
+                    s = dotPacked4x8AccSatEXT(int(a0[i].w), int(b0.w), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].x), int(b1.x), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].y), int(b1.y), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].z), int(b1.z), s);
+                    s = dotPacked4x8AccSatEXT(int(a1[i].w), int(b1.w), s);
+                    acc[i][j] += float(s) * (da[i] * sm.x) - dsa[i] * sm.y;
+                }
+            }
+        }
+#else
+        for (int bb = 0; bb < SB; ++bb) {
+            uvec4 b0[CN], b1[CN];
+            vec2 sm[CN];
+            for (int j = 0; j < CN; ++j) {
+                b0[j] = sw[2 * bb][tx + 16 * j];
+                b1[j] = sw[2 * bb + 1][tx + 16 * j];
+                sm[j] = ssm[bb][tx + 16 * j];
+            }
+            for (int i = 0; i < RI; ++i) {
+                const uvec4 a0 = sx[2 * bb][ty + 16 * i], a1 = sx[2 * bb + 1][ty + 16 * i];
+                const float da = sdx[bb][ty + 16 * i], dsa = ssa[bb][ty + 16 * i];
+                for (int j = 0; j < CN; ++j) {
+                    int s = dotPacked4x8EXT(int(a0.x), int(b0[j].x));
+                    s = dotPacked4x8AccSatEXT(int(a0.y), int(b0[j].y), s);
+                    s = dotPacked4x8AccSatEXT(int(a0.z), int(b0[j].z), s);
+                    s = dotPacked4x8AccSatEXT(int(a0.w), int(b0[j].w), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.x), int(b1[j].x), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.y), int(b1[j].y), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.z), int(b1[j].z), s);
+                    s = dotPacked4x8AccSatEXT(int(a1.w), int(b1[j].w), s);
+                    acc[i][j] += float(s) * (da * sm[j].x) - dsa * sm[j].y;
+                }
+            }
+        }
+#endif
+        barrier();
+    }
+    for (int i = 0; i < RI; ++i) {
+        const int m = m0 + ty + 16 * i;
+        if (m >= p.M) continue;
+        for (int j = 0; j < CN; ++j) F32(p.o_).d[m * p.N + n0 + tx + 16 * j] = acc[i][j];
+    }
+}

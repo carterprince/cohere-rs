@@ -6,6 +6,9 @@
 #include "common.glsl"
 #extension GL_EXT_integer_dot_product : require
 layout(local_size_x = 256) in;
+#ifndef R
+#define R 1 // output columns per 32-invocation group
+#endif
 layout(push_constant) uniform P { uint64_t qx, dx, qw, dw, o; int N, K, M; } p;
 int dot32(uvec4 a0, uvec4 a1, uvec4 w0, uvec4 w1) {
     int s = dotPacked4x8EXT(int(a0.x), int(w0.x));
@@ -19,22 +22,26 @@ int dot32(uvec4 a0, uvec4 a1, uvec4 w0, uvec4 w1) {
 }
 void main() {
     const int tid = int(gl_LocalInvocationID.x), l = tid & 31;
-    const int n = int(gl_WorkGroupID.x) * 8 + (tid >> 5);
+    const int n0 = (int(gl_WorkGroupID.x) * 8 + (tid >> 5)) * R;
     const int K16 = p.K / 16, KB = p.K / 32;
-    float acc[8] = float[8](0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
-    if (n < p.N) {
+    float acc[R][8];
+    for (int r = 0; r < R; ++r) for (int m = 0; m < 8; ++m) acc[r][m] = 0.0;
+    for (int r = 0; r < R; ++r) {
+        const int n = n0 + r;
+        if (n >= p.N) break;
         const int wr = n * K16, sr = n * KB;
         for (int b = l; b < KB; b += 32) {
             const uvec4 w0 = U4(p.qw).d[wr + 2 * b], w1 = U4(p.qw).d[wr + 2 * b + 1];
             const float dw = F32(p.dw).d[sr + b];
             for (int m = 0; m < p.M; ++m) {
                 const uvec4 a0 = U4(p.qx).d[m * K16 + 2 * b], a1 = U4(p.qx).d[m * K16 + 2 * b + 1];
-                acc[m] += float(dot32(a0, a1, w0, w1)) * F32(p.dx).d[m * KB + b] * dw;
+                acc[r][m] += float(dot32(a0, a1, w0, w1)) * F32(p.dx).d[m * KB + b] * dw;
             }
         }
     }
-    for (int m = 0; m < p.M; ++m) {
-        const float s = subgroupClusteredAdd(acc[m], 32);
-        if (l == 0 && n < p.N) F32(p.o).d[m * p.N + n] = s;
-    }
+    for (int r = 0; r < R; ++r)
+        for (int m = 0; m < p.M; ++m) {
+            const float s = subgroupClusteredAdd(acc[r][m], 32);
+            if (l == 0 && n0 + r < p.N) F32(p.o).d[m * p.N + n0 + r] = s;
+        }
 }

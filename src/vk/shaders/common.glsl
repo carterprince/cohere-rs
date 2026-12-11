@@ -13,6 +13,7 @@ layout(buffer_reference, std430, buffer_reference_align = 16) buffer V4 { vec4 d
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer U32 { uint d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 4) buffer I32 { int d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 16) buffer U4 { uvec4 d[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) buffer U32x2 { uvec2 d[]; };
 layout(buffer_reference, std430, buffer_reference_align = 1) buffer I8 { int8_t d[]; };
 
 float silu(float x) { return x / (1.0 + exp(-x)); }
@@ -51,3 +52,8 @@ void store_q8(uint64_t q, uint64_t qd, uint i, float v) {
     I8(q).d[i] = int8_t(int(round(v * id)));
     if ((i & 31u) == 0u) F32(qd).d[i >> 5] = d;
 }
+
+// Bits 0..15 of m (one per value) -> 0x10 in the byte of each set value: the 5th bits of 16 Q5_K values
+// laid out like a uvec4 of 16 bytes.
+uint hb_spread4(uint n) { return ((n * 0x00204081u) & 0x01010101u) << 4; }
+uvec4 hb_spread(uint m) { return uvec4(hb_spread4(m & 15u), hb_spread4((m >> 4) & 15u), hb_spread4((m >> 8) & 15u), hb_spread4((m >> 12) & 15u)); }

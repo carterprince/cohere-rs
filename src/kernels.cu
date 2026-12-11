@@ -234,7 +234,7 @@ extern "C" __global__ void attention(const float* q, const float* k, const float
     const float4* kb = reinterpret_cast<const float4*>(k + (size_t)kh * cap * hd);
     const float4* vb = reinterpret_cast<const float4*>(v + (size_t)kh * cap * hd);
     const float4* q4 = reinterpret_cast<const float4*>(qs);
-    // scores: one warp per key, lane l holds float4 l of the head dim (hd <= 128)
+    // scores: one warp per key, lane l holds float4s l, l + 32, ... of the head dim
     const int warp = tid >> 5, lane = tid & 31, nwarps = blockDim.x >> 5;
     const float4 ql = lane < hd4 ? q4[lane] : make_float4(0.f, 0.f, 0.f, 0.f);
     float m = -INFINITY;
@@ -243,6 +243,10 @@ extern "C" __global__ void attention(const float* q, const float* k, const float
         if (lane < hd4) {
             const float4 b = kb[(size_t)j * hd4 + lane];
             s = ql.x * b.x + ql.y * b.y + ql.z * b.z + ql.w * b.w;
+        }
+        for (int l = lane + 32; l < hd4; l += 32) {  // hd > 128 (the full model's encoder: 160)
+            const float4 a = q4[l], b = kb[(size_t)j * hd4 + l];
+            s += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
         }
         for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffff, s, o);
         s *= scale;

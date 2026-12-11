@@ -13,7 +13,9 @@ pub fn main() -> Result<()> {
         seed ^= seed << 17;
         ((seed >> 40) as f32 / (1u64 << 24) as f32) - 0.5
     };
-    let shapes = [(99, 4608, 768), (99, 768, 2304), (99, 2304, 768), (99, 768, 768), (25, 4608, 768), (150, 4608, 768)];
+    // a 6 s clip (75 frames): Nano's encoder shapes (d 768, ff 2304), then the full model's (d 1280, ff 3840)
+    let shapes = [(75, 4608, 768), (75, 768, 2304), (75, 2304, 768), (75, 1536, 768), (75, 768, 768),
+                  (75, 7680, 1280), (75, 1280, 3840), (75, 3840, 1280), (75, 2560, 1280), (75, 1280, 1280)];
     for &(m, n, k) in &shapes {
         let x = ctx.alloc(m * k * 4)?;
         let (qx, dx) = (ctx.alloc(m * k)?, ctx.alloc(m * k / 32 * 4)?);
@@ -31,12 +33,16 @@ pub fn main() -> Result<()> {
             *v = 0.01 + rnd().abs() * 0.01;
         }
         let quant = |c: &super::Cmd| {
-            c.dispatch("quant_q8", (((m * k / 32) as u32).div_ceil(64), 1, 1), Pc::default().p(x.addr).p(qx.addr).p(dx.addr).i((m * k / 32) as i32));
+            c.dispatch("quant_q8", (((m * k) as u32).div_ceil(256), 1, 1), Pc::default().p(x.addr).p(qx.addr).p(dx.addr).i((m * k) as i32));
         };
         let gemm = |c: &super::Cmd| {
+            // the engine's tile choice (Engine::gemm)
+            let tiles = m.div_ceil(128).max(1);
+            let ri = std::env::var("RI").ok().and_then(|v| v.parse().ok()).unwrap_or(m.div_ceil(16 * tiles).clamp(1, 8));
+            let wide = std::env::var_os("WIDE").is_some();
             c.dispatch(
-                "gemm_q8_r8",
-                ((n / 64) as u32, m.div_ceil(128) as u32, 1),
+                &format!("gemm_q8{}_r{ri}", if wide { "w" } else { "" }),
+                ((n / if wide { 128 } else { 64 }) as u32, m.div_ceil(16 * ri) as u32, 1),
                 Pc::default().p(qx.addr).p(dx.addr).p(qw.addr).p(dw.addr).p(o.addr).i(m as i32).i(n as i32).i(k as i32),
             );
         };

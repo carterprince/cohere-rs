@@ -1,9 +1,9 @@
 #version 460
 // q [nh][nq][hd]; k, v [nkv][cap][hd] (first kv_len rows valid); out q8 [nq][nh * hd].
 // causal_past >= 0: query i sees keys <= causal_past + i. posp (nullable) adds the device-side
-// position to kv_len and causal_past. Grid (nq, nh), workgroup 256; hd % 32 == 0, hd <= 128,
+// position to kv_len and causal_past. Grid (nq, nh), workgroup 256; hd % 32 == 0, hd <= 256,
 // kv_len <= MAXK.
-// Scores: a 32-invocation cluster per key, lane l holding vec4 l of the head dim (coalesced
+// Scores: a 32-invocation cluster per key, lane l holding vec4s l, l + 32 of the head dim (coalesced
 // reads, clustered sum). P.V: groups of hd/4 invocations (vec4 each) stride over keys, then the
 // groups' partials are summed.
 #include "common.glsl"
@@ -32,6 +32,8 @@ void main() {
     for (int j0 = 0; j0 < lim; j0 += 8) {
         const int j = j0 + cl;
         float s = (j < lim && lane < hd4) ? dot(ql, V4(p.k).d[kb + j * hd4 + lane]) : 0.0;
+        if (j < lim && lane + 32 < hd4)  // hd > 128 (the full model's encoder: 160)
+            s += dot(V4(p.q).d[(h * p.nq + i) * hd4 + lane + 32], V4(p.k).d[kb + j * hd4 + lane + 32]);
         s = subgroupClusteredAdd(s, 32) * p.scale;
         if (j < lim) {
             if (lane == 0) sc[j] = s;

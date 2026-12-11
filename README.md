@@ -43,10 +43,6 @@ Vulkan backend.
 cargo build --release --no-default-features --features vk
 ```
 
-The `vulkan` feature instead runs the model through
-[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)'s Vulkan backend (needs cmake, a C++ compiler,
-`glslc` and the Vulkan headers). Built together with `vk`, `--ggml` selects it.
-
 ## Transcribe files
 
 ```bash

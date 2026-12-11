@@ -1,0 +1,75 @@
+#version 460
+// Encoder self-attention (no mask), flash-attention style: q [nh][nq][hd]; k, v [nkv][cap][hd] (first
+// kv_len rows); out q8 [nq][nh * hd]. hd % 32 == 0, hd <= 160.
+// Workgroup = QPW queries of one head (a 32-invocation cluster each). Keys go through shared memory
+// in tiles of 32, loaded once for all QPW queries; each query keeps a running max / sum / P.V
+// (online softmax). Scores: invocation l takes key l of the tile; P.V: invocation l takes vec4 l
+// (and l + 32) of the head dim. Grid (ceil(nq / QPW), nh).
+#include "common.glsl"
+#ifndef QPW
+#define QPW 16  // 16 queries share each key tile (32: over the 64 KB shared-memory limit)
+#endif
+#define KT 32
+#define HD4 40  // max hd / 4
+layout(local_size_x = 32 * QPW) in;
+layout(push_constant) uniform P { uint64_t q, k, v, oq, od, posp; int nq, nh, nkv, hd, cap, kv_len, causal_past; float scale; } p;
+shared vec4 qs[QPW][HD4];
+shared vec4 ks[KT][HD4 + 1];  // +1: keys' rows land in different banks
+shared vec4 vs[KT][HD4];
+shared float ps[QPW][KT];
+void main() {
+    const int tid = int(gl_LocalInvocationID.x), l = tid & 31, cl = tid >> 5;
+    const int h = int(gl_WorkGroupID.y), kh = h / (p.nh / p.nkv), hd4 = p.hd / 4;
+    const int i = int(gl_WorkGroupID.x) * QPW + cl;
+    const bool live = i < p.nq;
+    const int kb = kh * p.cap * hd4, lim = p.kv_len;
+    for (int c = l; c < hd4; c += 32) qs[cl][c] = live ? V4(p.q).d[(h * p.nq + i) * hd4 + c] : vec4(0.0);
+    float m = -1.0 / 0.0, sum = 0.0;
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    for (int t0 = 0; t0 < lim; t0 += KT) {
+        const int nk = min(KT, lim - t0);
+        barrier();  // previous tile fully used (and qs visible on the first pass)
+        for (int e = tid; e < nk * hd4; e += 32 * QPW) {
+            const int j = e / hd4, c = e % hd4;
+            ks[j][c] = V4(p.k).d[kb + (t0 + j) * hd4 + c];
+            vs[j][c] = V4(p.v).d[kb + (t0 + j) * hd4 + c];
+        }
+        barrier();
+        float s = -1.0 / 0.0;
+        if (l < nk) {
+            s = 0.0;
+            for (int c = 0; c < hd4; ++c) s += dot(qs[cl][c], ks[l][c]);
+            s *= p.scale;
+        }
+        const float mn = max(m, subgroupClusteredMax(s, 32));
+        const float corr = exp(m - mn), e = l < nk ? exp(s - mn) : 0.0;
+        sum = sum * corr + subgroupClusteredAdd(e, 32);
+        acc0 *= corr;
+        acc1 *= corr;
+        m = mn;
+        ps[cl][l] = e;
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        for (int j = 0; j < nk; ++j) {
+            const float pj = ps[cl][j];
+            if (l < hd4) acc0 += pj * vs[j][l];
+            if (l + 32 < hd4) acc1 += pj * vs[j][l + 32];
+        }
+    }
+    const float inv = 1.0 / sum;
+    // q8 store, 128 head dims per pass: 4 consecutive values per invocation; a 32-value block spans 8
+    for (int o = 0; o < hd4; o += 32) {
+        const int c = o + l;
+        const vec4 a = (o == 0 ? acc0 : acc1) * inv;
+        if (live) {
+            const uint base = uint(i * p.nh * p.hd + h * p.hd + 4 * c);
+            const float amax = subgroupClusteredMax(c < hd4 ? max(max(abs(a.x), abs(a.y)), max(abs(a.z), abs(a.w))) : 0.0, 8);
+            if (c < hd4) {
+                const float d = amax / 127.0, id = d > 0.0 ? 1.0 / d : 0.0;
+                const ivec4 qv = ivec4(round(a * id));
+                U32(p.oq).d[base >> 2] = uint(qv.x & 255) | uint(qv.y & 255) << 8 | uint(qv.z & 255) << 16 | uint(qv.w & 255) << 24;
+                if ((l & 7) == 0) F32(p.od).d[base >> 5] = d;
+            }
+        }
+    }
+}

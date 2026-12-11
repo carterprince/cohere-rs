@@ -9,10 +9,8 @@ license = "Apache-2.0"
 default = ["cuda"]
 # The fast path: candle + custom CUDA kernels (NVIDIA).
 cuda = ["dep:candle-core", "candle-core/cuda", "dep:half", "dep:rayon", "dep:rustfft"]
-# Other GPUs: transcribe.cpp's Vulkan backend (build with --no-default-features --features vulkan).
-vulkan = ["dep:transcribe-cpp"]
 # Native Vulkan engine (ash + GLSL compute shaders) for non-NVIDIA GPUs.
-vk = ["dep:ash", "dep:candle-core", "dep:rayon", "dep:rustfft"]
+vk = ["dep:ash", "dep:candle-core", "dep:half", "dep:rayon", "dep:rustfft"]
 
 [dependencies]
 anyhow = "1.0.105"
@@ -25,7 +23,6 @@ libc = "0.2.191"
 rayon = { version = "1.12.0", optional = true }
 rustfft = { version = "6.4.1", optional = true }
 serde_json = "1.0.157"
-transcribe-cpp = { version = "0.6.0", default-features = false, features = ["vulkan"], optional = true }
 
 [profile.release]
 debug = false

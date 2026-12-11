@@ -56,6 +56,10 @@ pub struct Arena {
 }
 
 impl Arena {
+    /// GPU memory held (whole chunks).
+    pub fn bytes(&self) -> usize {
+        self.chunks.iter().map(|c| c.size).sum()
+    }
     pub fn new(chunk: usize) -> Self {
         Self { chunks: vec![], used: 0, chunk }
     }
@@ -158,13 +162,24 @@ impl Ctx {
                 .context("no host-visible memory")?
                 .0 as u32;
 
+            // The encoder GEMMs in 32-wide subgroups where the device allows (RDNA: wave32, ~3% faster
+            // there than the driver's default wave64; slower for the other kernels).
+            let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+            instance.get_physical_device_properties2(pd, &mut vk::PhysicalDeviceProperties2::default().push_next(&mut p13));
+            let sg32 = p13.min_subgroup_size <= 32
+                && 32 <= p13.max_subgroup_size
+                && p13.required_subgroup_size_stages.contains(vk::ShaderStageFlags::COMPUTE);
             let pcr = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::COMPUTE).size(128)];
             let layout = dev.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().push_constant_ranges(&pcr), None)?;
             let mut pipes = HashMap::new();
             for (n, spv) in SHADERS {
                 let code = ash::util::read_spv(&mut std::io::Cursor::new(spv))?;
                 let module = dev.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)?;
-                let stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                let mut req = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default().required_subgroup_size(32);
+                let mut stage = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::COMPUTE).module(module).name(c"main");
+                if sg32 && n.starts_with("gemm_q") {
+                    stage = stage.push_next(&mut req);
+                }
                 let ci = [vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout)];
                 let p = dev.create_compute_pipelines(vk::PipelineCache::null(), &ci, None).map_err(|(_, e)| anyhow!("pipeline {n}: {e}"))?[0];
                 dev.destroy_shader_module(module, None);
