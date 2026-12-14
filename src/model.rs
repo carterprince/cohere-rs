@@ -792,7 +792,8 @@ impl Model {
     }
 
     /// Greedy decode over the encoder output; returns the generated ids (no prompt, no eos).
-    pub fn decode(&self, enc: &Tensor, prompt: &[u32]) -> Result<Vec<u32>> {
+    /// Greedy decoding of at most `max_new` tokens (eos excluded).
+    pub fn decode(&self, enc: &Tensor, prompt: &[u32], max_new: usize) -> Result<Vec<u32>> {
         let kk = &self.k;
         let (nh, nkv, hd, dm, eps) = (self.dec_heads, self.dec_kv_heads, self.dec_hd, self.dd, self.dec_eps);
         let t_enc = enc.dim(1)?;
@@ -828,10 +829,11 @@ impl Model {
             })
         };
         let n0 = prompt.len();
+        let limit = cap.min(n0 + max_new); // sequence length at which decoding stops
         let am = self.dec_step(&prompt_ids, n0, 0, &bufs(n0)?, &cache, &cross, t_enc)?;
         if self.dec_mv.is_some() && std::env::var_os("COHERE_NO_GRAPH").is_none() {
             let last = am.flatten_all()?.narrow(0, n0 - 1, 1)?;
-            return self.decode_graph(&last, n0, &cache, &cross, t_enc, chunk);
+            return self.decode_graph(&last, n0, limit, &cache, &cross, t_enc, chunk);
         }
         let mut last = am.flatten_all()?.narrow(0, n0 - 1, 1)?;
         let one = bufs(1)?;
@@ -839,7 +841,7 @@ impl Model {
         let mut pending = vec![last.clone()];
         let mut out = Vec::new();
         loop {
-            let stop = past + 1 >= cap;
+            let stop = past + 1 >= limit;
             if pending.len() >= chunk || stop {
                 let ids = Tensor::cat(&pending, 0)?.to_vec1::<u32>()?;
                 pending.clear();
@@ -860,7 +862,7 @@ impl Model {
             pending.push(last.clone());
             past += 1;
         }
-        out.truncate(cap.saturating_sub(n0));
+        out.truncate(limit.saturating_sub(n0));
         Ok(out)
     }
 
@@ -878,7 +880,7 @@ impl Model {
     /// Single-token decode steps as one CUDA graph per utterance, replayed until eos. The token,
     /// its position and the generated ids live on the device; the host reads them every `chunk`.
     #[allow(clippy::too_many_arguments)]
-    fn decode_graph(&self, last: &Tensor, n0: usize, cache: &[(Tensor, Tensor)], cross: &[(Tensor, Tensor)], t_enc: usize, chunk: usize) -> Result<Vec<u32>> {
+    fn decode_graph(&self, last: &Tensor, n0: usize, limit: usize, cache: &[(Tensor, Tensor)], cross: &[(Tensor, Tensor)], t_enc: usize, chunk: usize) -> Result<Vec<u32>> {
         let kk = &self.k;
         let (mvs, head_mv) = self.dec_mv.as_ref().unwrap();
         let (nh, hd, dm, cap) = (self.dec_heads, self.dec_hd, self.dd, self.max_len);
@@ -915,7 +917,7 @@ impl Model {
         let mut past = n0; // tokens in the KV cache
         let mut seen = 0; // hist entries already read (hist[0] comes from the prefill)
         loop {
-            let n = chunk.min(cap - 1 - past.min(cap - 1));
+            let n = chunk.min(limit - 1 - past.min(limit - 1));
             for _ in 0..n {
                 graph.launch()?;
             }
@@ -923,7 +925,7 @@ impl Model {
             let have = past - n0 + 1;
             let ids = gb.hist.narrow(0, seen, have - seen)?.to_vec1::<u32>()?;
             seen = have;
-            let mut done = past + 1 >= cap;
+            let mut done = past + 1 >= limit;
             for id in ids {
                 if id == self.eos {
                     done = true;
@@ -932,6 +934,7 @@ impl Model {
                 out.push(id);
             }
             if done {
+                out.truncate(limit - n0);
                 return Ok(out);
             }
         }
@@ -1059,7 +1062,7 @@ impl Model {
         let enc = self.encode(&mel, l)?;
         self.dev.synchronize()?;
         let t1 = std::time::Instant::now();
-        let ids = self.decode(&enc, prompt)?;
+        let ids = self.decode(&enc, prompt, crate::chunk::max_new_tokens(pcm.len(), prompt.len(), self.max_len))?;
         let t2 = std::time::Instant::now();
         let text = self.detok.decode(&ids);
         Ok((

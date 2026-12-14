@@ -160,6 +160,18 @@ impl Chunker {
     }
 }
 
+/// The reference's `generation_config.json` caps a sequence (prompt included) at 512 tokens; the GGUF's
+/// `generation.max_length` (4096) only sizes the KV cache.
+const REFERENCE_MAX_LENGTH: usize = 512;
+
+/// Runaway guard: the most tokens to generate for `samples` of 16 kHz audio after an `n0`-token prompt.
+/// Speech never comes close (the fastest labeled clip is 8.1 tokens/s, 19 tokens in 2.4 s; a 35 s chunk of
+/// fast speech is ~175 tokens), but a model stuck repeating itself stops here instead of at the cache size.
+pub fn max_new_tokens(samples: usize, n0: usize, max_len: usize) -> usize {
+    let by_audio = 16 + (8 * samples).div_ceil(16000);
+    by_audio.min(REFERENCE_MAX_LENGTH.min(max_len).saturating_sub(n0)).max(1)
+}
+
 /// `_is_chinese_or_japanese_char`.
 fn is_chinese_or_japanese_char(c: char) -> bool {
     let c = c as u32;

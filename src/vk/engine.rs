@@ -1016,6 +1016,7 @@ impl Engine {
         let rec = c.finish()?;
         let hist = db.hist.slice::<u32>();
         let cap = self.max_len;
+        let max_new = crate::chunk::max_new_tokens(pcm.len(), n0, cap); // runaway guard
         let mut out = vec![];
         let mut past = n0; // tokens in the KV cache
         let mut seen = 0;
@@ -1029,13 +1030,14 @@ impl Engine {
                 }
                 out.push(id);
             }
-            if past + chunk >= cap {
+            if past + chunk >= cap || out.len() >= max_new {
                 break;
             }
             rec.submit_wait()?;
             past += chunk;
         }
         drop(rec);
+        out.truncate(max_new);
         let t2 = std::time::Instant::now();
         let text = self.detok.decode(&out);
         Ok((text, Timing { encode_ms: (t1 - t0).as_secs_f64() * 1e3, decode_ms: (t2 - t1).as_secs_f64() * 1e3, n_tokens: out.len() }))
