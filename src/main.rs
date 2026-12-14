@@ -3,6 +3,7 @@
 //!
 //! usage: cohere-rs -m MODEL.gguf [--style verbatim|clean] [-l LANG|auto] [--repeat N] WAV...
 //!        cohere-rs daemon -m MODEL.gguf [--style S] [-l LANG]   (push-to-talk dictation, see daemon.rs)
+//!        cohere-rs splits -m MODEL.gguf WAV...   (print the long-audio chunk ranges, see chunk.rs)
 //! Prints one JSON line per file.
 
 #[cfg(all(feature = "cuda", feature = "vk"))]
@@ -10,7 +11,11 @@ compile_error!("the `cuda` and `vk` features are exclusive");
 #[cfg(not(any(feature = "cuda", feature = "vk")))]
 compile_error!("enable the `cuda` or `vk` feature");
 
+#[cfg(any(feature = "cuda", feature = "vk"))]
+mod chunk;
 mod daemon;
+#[cfg(any(feature = "cuda", feature = "vk"))]
+mod letters;
 #[cfg(feature = "vk")]
 mod vk;
 #[cfg(feature = "cuda")]
@@ -48,18 +53,28 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let (mut model, mut style, mut lang, mut repeat, mut files, mut daemon, mut dry_run) =
         (None, "verbatim".to_string(), Some("en".to_string()), 1usize, vec![], false, false);
+    let mut splits = false;
     while let Some(a) = args.next() {
         match a.as_str() {
             "-m" | "--model" => model = args.next().map(PathBuf::from),
             "--style" => style = args.next().context("--style needs a value")?,
             "-l" | "--language" => lang = args.next().filter(|l| l != "auto"),
             "daemon" => daemon = true,
+            "splits" => splits = true,
             "--dry-run" => dry_run = true,
             "--repeat" => repeat = args.next().context("--repeat needs a value")?.parse()?,
             _ => files.push(PathBuf::from(a)),
         }
     }
     let model = model.context("usage: cohere-rs -m MODEL.gguf [--style S] [-l LANG] [--repeat N] WAV...")?;
+    if splits {
+        let ch = chunk::Chunker::from_gguf(&model)?;
+        for f in &files {
+            let pcm = read_wav(f)?;
+            println!("{}", serde_json::json!({"file": f.display().to_string(), "n": pcm.len(), "ranges": ch.ranges(&pcm)}));
+        }
+        return Ok(());
+    }
     #[cfg(feature = "vk")]
     {
         run_vk(model, style, lang, repeat, files, daemon, dry_run)
@@ -74,15 +89,19 @@ fn run_vk(model: PathBuf, style: String, lang: Option<String>, repeat: usize, fi
     let m = vk::engine::Engine::load(&model)?;
     eprintln!("loaded {} in {:.0} ms (device: {}, weights {:.0} MiB)", model.display(), t0.elapsed().as_secs_f64() * 1e3, m.device_name, m.weight_mib);
     let prompt = m.prompt(&style, lang.as_deref())?;
+    let ch = chunk::Chunker::from_gguf(&model)?;
+    let lang = lang.as_deref();
     if daemon {
-        return daemon::main(&mut |pcm| Ok(m.transcribe(pcm, &prompt)?.0), dry_run);
+        return daemon::main(&mut |pcm| Ok(ch.transcribe(pcm, lang, |c| m.transcribe(c, &prompt))?.0), dry_run);
     }
     for f in &files {
         let pcm = read_wav(f)?;
         for _ in 0..repeat {
             let t = std::time::Instant::now();
-            let (text, tm) = m.transcribe(&pcm, &prompt)?;
+            let (text, tms) = ch.transcribe(&pcm, lang, |c| m.transcribe(c, &prompt))?;
             let total = t.elapsed().as_secs_f64() * 1e3;
+            let (encode_ms, decode_ms, n_tokens) =
+                tms.iter().fold((0.0, 0.0, 0), |a, t| (a.0 + t.encode_ms, a.1 + t.decode_ms, a.2 + t.n_tokens));
             println!(
                 "{}",
                 serde_json::json!({
@@ -90,9 +109,10 @@ fn run_vk(model: PathBuf, style: String, lang: Option<String>, repeat: usize, fi
                     "text": text,
                     "audio_s": pcm.len() as f64 / 16000.0,
                     "total_ms": total,
-                    "encode_ms": tm.encode_ms,
-                    "decode_ms": tm.decode_ms,
-                    "n_tokens": tm.n_tokens,
+                    "chunks": tms.len(),
+                    "encode_ms": encode_ms,
+                    "decode_ms": decode_ms,
+                    "n_tokens": n_tokens,
                 })
             );
         }
@@ -112,16 +132,20 @@ fn run(model: PathBuf, style: String, lang: Option<String>, repeat: usize, files
     dev.synchronize()?;
     eprintln!("loaded {} ({}) in {:.0} ms", model.display(), m.weight_type, t0.elapsed().as_secs_f64() * 1e3);
     let prompt = m.prompt(&style, lang.as_deref())?;
+    let ch = chunk::Chunker::from_gguf(&model)?;
+    let lang = lang.as_deref();
     if daemon {
-        return daemon::main(&mut |pcm| Ok(m.transcribe(pcm, &prompt)?.0), dry_run);
+        return daemon::main(&mut |pcm| Ok(ch.transcribe(pcm, lang, |c| m.transcribe(c, &prompt))?.0), dry_run);
     }
 
     for f in &files {
         let pcm = read_wav(f)?;
         for _ in 0..repeat {
             let t = std::time::Instant::now();
-            let (text, tm) = m.transcribe(&pcm, &prompt)?;
+            let (text, tms) = ch.transcribe(&pcm, lang, |c| m.transcribe(c, &prompt))?;
             let total = t.elapsed().as_secs_f64() * 1e3;
+            let (encode_ms, decode_ms, n_tokens) =
+                tms.iter().fold((0.0, 0.0, 0), |a, t| (a.0 + t.encode_ms, a.1 + t.decode_ms, a.2 + t.n_tokens));
             println!(
                 "{}",
                 serde_json::json!({
@@ -129,9 +153,10 @@ fn run(model: PathBuf, style: String, lang: Option<String>, repeat: usize, files
                     "text": text,
                     "audio_s": pcm.len() as f64 / 16000.0,
                     "total_ms": total,
-                    "encode_ms": tm.encode_ms,
-                    "decode_ms": tm.decode_ms,
-                    "n_tokens": tm.n_tokens,
+                    "chunks": tms.len(),
+                    "encode_ms": encode_ms,
+                    "decode_ms": decode_ms,
+                    "n_tokens": n_tokens,
                 })
             );
         }

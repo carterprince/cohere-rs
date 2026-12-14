@@ -296,6 +296,57 @@ fn save_history(pcm: &[f32], text: &str) -> Result<()> {
     Ok(())
 }
 
+/// The model marks yelled words with square brackets (`it's [popping off]!`); paste them in caps
+/// without the brackets (`it's POPPING OFF!`). Scanning left to right, a `[` opens a span that the
+/// next `]` closes; brackets inside a span, a `]` outside one and a `[` never closed are strays.
+/// Only closed spans are capitalized, and every bracket is dropped from the pasted text. History
+/// keeps the raw text, which the labeler shows for editing.
+fn yell(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut caps = vec![false; chars.len()];
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            if let Some(len) = chars[i + 1..].iter().position(|&c| c == ']') {
+                let close = i + 1 + len;
+                caps[i..close].fill(true);
+                i = close + 1;
+                continue;
+            }
+            break; // no `]` after this `[`: nothing more to capitalize
+        }
+        i += 1;
+    }
+    let mut out = String::with_capacity(text.len());
+    for (&c, &cap) in chars.iter().zip(&caps) {
+        match c {
+            '[' | ']' => {}
+            _ if cap => out.extend(c.to_uppercase()),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn yell() {
+        let y = super::yell;
+        assert_eq!(y("it's [popping off]!"), "it's POPPING OFF!");
+        assert_eq!(y("[cope]! [cope]!"), "COPE! COPE!");
+        assert_eq!(y("[lock in, dude]!"), "LOCK IN, DUDE!");
+        assert_eq!(y("[let's [fucking [go]!"), "LET'S FUCKING GO!");
+        assert_eq!(y("okay, let's see it. [holy fucking [coal]!"), "okay, let's see it. HOLY FUCKING COAL!");
+        assert_eq!(y("[a [b] c]"), "A B c");
+        assert_eq!(y("no brackets"), "no brackets");
+        assert_eq!(y("open [only"), "open only");
+        assert_eq!(y("a ] b [c] d"), "a  b C d");
+        assert_eq!(y("[x]] y"), "X y");
+        assert_eq!(y("[a] then [b"), "A then b");
+    }
+}
+
 /// `transcribe` maps 16 kHz mono samples to text.
 pub fn main(transcribe: &mut dyn FnMut(&[f32]) -> Result<String>, dry_run: bool) -> Result<()> {
     // Warm up (kernels, GPU buffers) so the first dictation isn't slow.
@@ -335,7 +386,7 @@ pub fn main(transcribe: &mut dyn FnMut(&[f32]) -> Result<String>, dry_run: bool)
                     Ok(text) => {
                         eprintln!("{audio_s:.2} s audio -> {:.0} ms: {text:?}", t.elapsed().as_secs_f64() * 1e3);
                         if !text.is_empty() {
-                            let _ = out_tx.send(text.clone());
+                            let _ = out_tx.send(yell(&text));
                         }
                         if let Err(e) = save_history(&pcm, &text) {
                             eprintln!("history: {e:#}");

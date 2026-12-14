@@ -51,6 +51,12 @@ cohere-rs -m model-Q8_0.gguf [--style verbatim|clean] [-l en|auto] clip.wav ...
 
 Input is 16 kHz mono WAV. Prints one JSON line per file with the text and timings.
 
+Long audio is handled exactly like the reference processor (Transformers `cohere_asr_v2`): audio over 30 s is cut
+into chunks of at most 35 s, each split at the start of the quietest 0.1 s window in the chunk's last 5 s; every chunk
+is transcribed on its own and the texts are joined with a space (no separator for Chinese and Japanese). The
+parameters come from the GGUF. `cohere-rs splits -m MODEL.gguf WAV...` prints the chunk ranges. On 92 test files
+(up to 10 min) the ranges match the reference to the sample.
+
 ## Dictation daemon
 
 ```bash
@@ -59,7 +65,7 @@ cohere-rs daemon -m model-Q8_0.gguf
 
 Hold **F14** to record from the default PipeWire source and release to transcribe; the text is pasted into the
 focused window (clipboard and primary selection are set, Shift+Insert is sent, then both are restored).
-**Escape** while recording cancels. Presses shorter than 0.25 s are ignored. Recordings are cleaned up before
+**Escape** while recording cancels. Text the model marks as yelled with square brackets (`it's [popping off]!`) is pasted in caps without the brackets (`it's POPPING OFF!`); a stray bracket is dropped. The saved history keeps the raw text. Presses shorter than 0.25 s are ignored. Recordings are cleaned up before
 transcription: the first 50 ms are dropped (some laptop microphones start with a loud burst when they wake) and DC
 offset is removed. The last 100 dictations are kept in `~/.local/share/cohere-rs/history/` as 16 kHz WAV files,
 each with a `.txt` of its transcript, e.g. to label later as training data.
